@@ -158,12 +158,12 @@ export function progressText(view: ReturnType<typeof summarize>) {
         : "暂无需你操作",
   ];
 
-  const lines: string[] = [
-    `【进度概括】${summaryParts.join("，")}。（项目经理：${view.manager}）`,
-  ];
+  const lines: string[] = [`【进度概括】${summaryParts.join("，")}。（项目经理：${view.manager}）`];
 
   if (view.approvals.length >= 3) {
-    lines.push("【提醒】当前堆积的待审核项较多；如果看起来有异常，建议先选暂停口令，或在电脑端保存进度并暂停项目排查。");
+    lines.push(
+      "【提醒】当前堆积的待审核项较多；如果看起来有异常，建议先选暂停口令，或在电脑端保存进度并暂停项目排查。",
+    );
   }
 
   lines.push(
