@@ -1,0 +1,248 @@
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout } from "node:timers/promises";
+import { privateDirectory } from "../../host/files.ts";
+import { HOME } from "../../host/home.ts";
+import { answerDraft, draftRevision, draftStatus, prepare, readDraft, startDraft, withIntakeLock } from "./intake.ts";
+import { summarize } from "./summary.ts";
+import { Project, type Config } from "./project.ts";
+import { capability, resolveRoutes, scheduler } from "./run.ts";
+import { catalog } from "../workbuddy/agent.ts";
+
+const help = `agent-autoloop project capabilities <配置.json>
+agent-autoloop project workbuddy-models [官方 CLI 路径]
+agent-autoloop project draft <项目> <发起入口>
+agent-autoloop project answer <项目> <goal|acceptance|manager|budget> <答案.txt>
+agent-autoloop project prepare <项目> <配置.json>
+agent-autoloop project confirm <项目> <确认编号>
+agent-autoloop project start <项目> <已确认配置.json> <发起入口>
+agent-autoloop project status <项目>
+agent-autoloop project progress <项目>
+agent-autoloop project gmail <login|check|open|sync|watch> [参数]
+agent-autoloop project run <项目> [--watch|--tick]
+agent-autoloop project grant <项目> <入口>
+agent-autoloop project input <项目> <入口> <指令.json>
+agent-autoloop project export <项目> <新目录>
+agent-autoloop project install-skill <App 的 skills 目录>`;
+
+function rootFor(id: string) {
+  if (!/^[a-z][a-z0-9-]{0,47}$/.test(id ?? "")) throw new Error("请指定有效的项目编号");
+  return join(HOME, "projects", id);
+}
+
+function json(file: string) {
+  return JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+}
+
+function keyFor(root: string, entry: string) {
+  return createHmac("sha256", readFileSync(join(root, "entry.key")))
+    .update(entry)
+    .digest("hex");
+}
+
+const show = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+
+export default async function projectCommand([action, id, extra, last]: string[]) {
+  if (!action || action === "--help") return console.log(help);
+  if (action === "workbuddy-models") {
+    const program = id || process.env.WORKBUDDY_CLI_ENTRY;
+    const models = await catalog(program);
+    const routes = models.map((model, i) => ({
+      id: "wb-" + (i + 1),
+      app: "WorkBuddy",
+      use: "workbuddy",
+      model,
+      pool: "tencent",
+      ...(program ? { program } : {}),
+    }));
+    return show({ models, routes, liveVerified: false });
+  }
+  if (action === "gmail") return (await import("./gmail-command.ts")).gmailCommand(id, extra);
+  if (action === "capabilities") {
+    const config = json(id) as Config;
+    Project.validate(config);
+    resolveRoutes(config);
+    return show(await Promise.all(config.routes.map(capability)));
+  }
+  if (action === "install-skill") {
+    if (!id) throw new Error(help);
+    const target = resolve(id, "project-manager");
+    const source = resolve(import.meta.dirname, "../../skills/project-manager");
+    if (existsSync(target)) throw new Error("目标已有 project-manager Skill");
+    mkdirSync(id, { recursive: true });
+    const staging = `${target}.${randomUUID()}`;
+    mkdirSync(staging);
+    for (const file of ["SKILL.md", "usage.md", "example.json"]) copyFileSync(join(source, file), join(staging, file));
+    renameSync(staging, target);
+    return show({ installed: target });
+  }
+  const root = rootFor(id);
+  if (action === "draft") return show(startDraft(root, extra));
+  const draft = readDraft(root);
+  const started = existsSync(join(root, "project.db"));
+  if (action === "answer") {
+    if (started || !draft) throw new Error("请先建立未启动的 draft");
+    return show(
+      withIntakeLock(root, () => {
+        if (existsSync(join(root, "project.db"))) throw new Error("项目已启动");
+        return answerDraft(
+          root,
+          readDraft(root)!,
+          extra,
+          readFileSync(last, "utf8")
+            .replace(/^\uFEFF/, "")
+            .trim(),
+        );
+      }),
+    );
+  }
+  if (action === "prepare") {
+    if (started || !draft) throw new Error("请先建立未启动的 draft");
+    const config = json(extra) as Config;
+    return show(
+      withIntakeLock(root, () => {
+        if (existsSync(join(root, "project.db"))) throw new Error("项目已启动");
+        return prepare(root, readDraft(root)!, config);
+      }),
+    );
+  }
+  if (action === "start" || action === "confirm") {
+    if (started) throw new Error("项目已启动，请查看 status");
+    if (draft && action === "start") throw new Error("草稿须先 prepare，再用 confirm 确认方案");
+    const proposal = draftRevision(draft);
+    if (action === "confirm" && (!proposal || proposal.revision !== extra))
+      throw new Error("确认编号不匹配，请查看 status 中的当前方案");
+    const config = proposal?.config ?? (json(extra) as Config);
+    const entry = draft?.entry ?? last;
+    Project.validate(config);
+    resolveRoutes(config);
+    if (!config.entries.includes(entry)) throw new Error("发起入口未登记");
+    const capabilities = await Promise.all(config.routes.map(capability));
+    show(capabilities);
+    const unavailable = capabilities.filter((item) => !item.available);
+    if (unavailable.length)
+      throw new Error(
+        `请确认登记路线。可选替代：${
+          capabilities
+            .filter((c) => c.available)
+            .map((c) => c.identity)
+            .join("、") || "无"
+        }`,
+      );
+    privateDirectory(root);
+    withIntakeLock(root, () => {
+      const latest = readDraft(root);
+      if (proposal && draftRevision(latest)?.revision !== proposal.revision)
+        throw new Error("核验期间方案已修改，请确认当前编号");
+      if (!proposal && latest) throw new Error("草稿须先 prepare，再用 confirm 确认方案");
+      if (existsSync(join(root, "entry.key"))) throw new Error("项目编号已存在");
+      const project = new Project(root);
+      try {
+        writeFileSync(join(root, "entry.key"), randomBytes(32), { mode: 0o600, flag: "wx" });
+        project.create(config, { entry, actor: userInfo().username, id: proposal?.revision ?? randomUUID() });
+      } finally {
+        project.close();
+      }
+    });
+    return show({ id, manager: config.manager, root });
+  }
+  if (draft && !started) {
+    if (action === "status") return show(draftStatus(draft));
+    throw new Error("草稿等待回答或确认。请先 prepare 并用 confirm 确认当前方案");
+  }
+  if (!existsSync(join(root, "project.db"))) throw new Error("项目尚未创建");
+  const project = new Project(root);
+  try {
+    const state = project.state();
+    if (action === "status") return show({ ...state, progress: summarize(state, root) });
+    if (action === "progress") return show(summarize(state, root));
+    if (action === "grant" || action === "input") {
+      if (!state.config.entries.includes(extra)) throw new Error("该入口未授权");
+      const key = keyFor(root, extra);
+      if (action === "grant") return console.log(key);
+      const token = process.env.AGENT_AUTOLOOP_PROJECT_TOKEN ?? "";
+      if (token.length !== key.length || !timingSafeEqual(Buffer.from(token), Buffer.from(key)))
+        throw new Error("入口密钥不正确");
+      const data = json(last);
+      const source = { entry: extra, actor: userInfo().username, id: data.id };
+      if (data.kind === "update") project.update(source, data.task, data.version, data.patch);
+      else if (data.kind === "decision") project.decide(source, data.approval, data.decision);
+      else if (data.kind === "manager") {
+        const selected = state.config.routes.find((r) => r.id === data.route);
+        if (!selected) throw new Error("经理路线未登记");
+        const report = await capability(selected);
+        if (!report.available) throw new Error(report.reason);
+        project.changeManager(source, data.route, data.change);
+      } else if (data.kind === "reconcile") {
+        if (!["not-executed", "recover"].includes(data.resolution)) throw new Error("尝试核实结论无效");
+        project.receive(
+          data.run,
+          data.resolution === "recover"
+            ? { outcome: "done", session: data.session }
+            : { outcome: "failed", error: data.evidence },
+          data.payload,
+          data.resolution === "recover" ? "started" : "not-started",
+          { source, evidence: data.evidence },
+        );
+      } else if (data.kind === "reference") project.note(source, data.text);
+      else project.control(source, data.task, data.kind, data.value);
+      return show({ status: project.state().status });
+    }
+    if (action === "run") {
+      if (extra !== undefined && extra !== "--watch" && extra !== "--tick") throw new Error(help);
+      const runner = scheduler(project, root);
+      let owned = false;
+      try {
+        do {
+          owned = await runner.tick();
+          const current = project.state();
+          if (
+            extra === "--tick" ||
+            (current.status === "accepted" && !current.attempts.some((a) => a.status === "reserved"))
+          )
+            break;
+          if (extra !== "--watch") {
+            const queue = runner.queue();
+            if (
+              !owned ||
+              !current.attempts.some((a) => a.status === "reserved") ||
+              (queue.active === 0 &&
+                queue.receipts > 0 &&
+                queue.pending.every((item) => (item.retryAt ?? 0) > Date.now()))
+            )
+              break;
+          }
+          await setTimeout(350);
+        } while (true);
+      } finally {
+        runner.close();
+      }
+      const current = project.state();
+      return show({
+        status: current.status,
+        approvals: current.approvals.filter((a) => !a.decision),
+        uncertain: current.attempts.filter((a) => a.status === "unknown").map((a) => a.run),
+        budget: current.budget,
+        queue: runner.queue(),
+        schedulerBusy: !owned,
+      });
+    }
+    if (action === "export") {
+      if (!state.delivery) throw new Error("项目需要完成最终验收才能导出");
+      const target = resolve(extra);
+      if (existsSync(target)) throw new Error("导出目标已存在，请指定新目录");
+      const stage = `${target}.agent-autoloop-${randomUUID()}`;
+      mkdirSync(stage);
+      for (const [name, content] of Object.entries(state.delivery))
+        writeFileSync(join(stage, name), content, { flag: "wx" });
+      // Rename publishes the checked set together. A previous export is kept.
+      renameSync(stage, target);
+      return show({ output: target, evidence: state.evidence });
+    }
+    throw new Error(help);
+  } finally {
+    project.close();
+  }
+}

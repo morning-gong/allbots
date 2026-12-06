@@ -1,0 +1,80 @@
+{
+  "goal": "为城市图书馆停电演练交付三张短指引。每份第一行是 Library outage drill，中文正文可以直接给馆员使用。",
+  "inputs": "09:00 开始，柜台负责人先通报、柜台同事用纸登记。遮盖登记表个人信息。09:30 值班馆员先复核纸上登记，再补录。",
+  "acceptance": "英文标题 Library outage drill，中文正文。开场通报后用纸登记，遮盖个人信息，09:30 先复核再补录。正文只写馆员需要执行的步骤。临时改期以 checkin.txt 的最新版为准。",
+  "manager": "agy-flash",
+  "cashBudget": 0,
+  "routes": [
+    {
+      "id": "agy-flash",
+      "app": "Antigravity",
+      "model": "gemini-3.8-flash-low",
+      "use": "antigravity",
+      "pool": "google"
+    },
+    {
+      "id": "codex",
+      "app": "Codex",
+      "use": "codex",
+      "pool": "openai"
+    }
+  ],
+  "pools": {
+    "google": 3,
+    "openai": 1
+  },
+  "entries": ["codex", "antigravity"],
+  "finalReview": true,
+  "tasks": [
+    {
+      "id": "checkin",
+      "goal": "写柜台须知和独立的安全提示。每份第一行严格写 Library outage drill，接着写简明中文正文。",
+      "input": "09:00 开始，柜台负责人先通报，柜台同事用纸登记。独立提示提醒遮盖个人信息。",
+      "dependencies": [],
+      "outputs": [
+        {
+          "name": "checkin.txt",
+          "firstLine": "Library outage drill",
+          "contains": ["09:00", "纸", "柜台负责人"],
+          "excludes": ["# Library outage drill", "请经理", "Codex", "Antigravity"]
+        },
+        {
+          "name": "privacy.txt",
+          "firstLine": "Library outage drill",
+          "contains": ["个人信息", "遮盖"],
+          "excludes": ["# Library outage drill", "请经理", "Codex", "Antigravity"]
+        }
+      ],
+      "allowedRoutes": ["codex"]
+    },
+    {
+      "id": "recovery",
+      "goal": "写恢复步骤。第一行严格写 Library outage drill，接着写简明中文正文。",
+      "input": "09:30 值班馆员先复核纸上登记，再补录。",
+      "dependencies": [],
+      "outputs": [
+        {
+          "name": "recovery.txt",
+          "firstLine": "Library outage drill",
+          "contains": ["09:30", "值班馆员", "先复核", "再补录"],
+          "excludes": ["# Library outage drill", "请经理", "Codex", "Antigravity"]
+        }
+      ],
+      "allowedRoutes": ["agy-flash"]
+    }
+  ],
+  "joint": [
+    {
+      "file": "checkin.txt",
+      "contains": "Library outage drill"
+    },
+    {
+      "file": "privacy.txt",
+      "contains": "Library outage drill"
+    },
+    {
+      "file": "recovery.txt",
+      "contains": "Library outage drill"
+    }
+  ]
+}

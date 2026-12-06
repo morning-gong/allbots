@@ -1,0 +1,955 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { Result } from "../../protocol/validate.ts";
+
+export type Route = {
+  id: string;
+  app: string;
+  model?: string;
+  use: string;
+  pool: string;
+  program?: string;
+  command?: string[];
+  effort?: string;
+  timeout?: number;
+};
+export type Output = { name: string; contains?: string[]; excludes?: string[]; firstLine?: string; equals?: string };
+export type Task = {
+  id: string;
+  goal: string;
+  input: string;
+  dependencies: string[];
+  outputs: Output[];
+  allowedRoutes?: string[];
+  maxCalls?: number;
+};
+export type Config = {
+  goal: string;
+  inputs: string;
+  acceptance: string;
+  manager: string;
+  routes: Route[];
+  pools: Record<string, number>;
+  entries: string[];
+  tasks: Task[];
+  joint?: { file: string; contains: string }[];
+  humanAcceptance?: boolean;
+  finalReview?: boolean;
+  cashBudget?: 0;
+  maxConcurrent?: number;
+  direct?: boolean;
+};
+type Revision = Pick<Task, "goal" | "outputs"> & { input?: string; regenerate?: string[] };
+export type Source = { entry: string; actor: string; id: string };
+type Input = Source & { at: string; kind: string; task?: string; version?: number; data?: unknown };
+type Approval = {
+  id: number;
+  kind: "budget" | "conflict" | "quality" | "acceptance";
+  task: string;
+  question: string;
+  evidence: unknown;
+  options: { id: string; quality: string; calls: number }[];
+  recommendation: string;
+  decision?: string;
+};
+type Retry = { reason: string; change: string };
+type Work = Task & {
+  version: number;
+  priority: number;
+  route?: string;
+  reason?: string;
+  paused?: boolean;
+  cancelled?: boolean;
+  accepted?: Record<string, string>;
+  reuse?: Record<string, string>;
+  regenerateFrom?: Record<string, number>;
+  retry?: Retry;
+  problem?: string;
+  versions: { version: number; goal: string; outputs: Output[] }[];
+};
+export type Attempt = {
+  run: number;
+  task: string;
+  version: number;
+  route: Route;
+  reason: string;
+  outputs: Output[];
+  status: "reserved" | "unknown" | "done";
+  at: string;
+  finished?: string;
+  result?: Result;
+  artifact?: Record<string, string>;
+  retry?: Retry;
+  dependencyVersions: Record<string, number>;
+  goal: string;
+  input: string;
+  report?: string;
+  launch?: "unconfirmed" | "started" | "not-started";
+};
+type State = {
+  config: Config;
+  inputs: Input[];
+  tasks: Work[];
+  attempts: Attempt[];
+  approvals: Approval[];
+  status: "planning" | "working" | "awaiting-acceptance" | "accepted" | "blocked";
+  managerRetry?: Retry;
+  questions?: { key: string; text: string; cancelled?: boolean }[];
+  delivery?: Record<string, string>;
+  evidence?: string[];
+  review?: boolean;
+  confirmed?: boolean;
+};
+
+const PLAN = "@plan";
+const FINAL = "@review";
+const ACCEPT = "@accept";
+const ID = /^[a-z][a-z0-9-]{0,47}$/;
+const FILE = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
+const MODEL = /^[a-z0-9][a-z0-9_.:-]{0,99}$/i;
+const words = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+function requireThat(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+const positive = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const unique = (items: string[]) => new Set(items).size === items.length;
+const passes = (o: Output, text: unknown): text is string =>
+  words(text) &&
+  (o.equals === undefined || text === o.equals) &&
+  (o.firstLine === undefined || text.split(/\r?\n/, 1)[0] === o.firstLine) &&
+  (o.contains ?? []).every((part) => text.includes(part)) &&
+  (o.excludes ?? []).every((part) => !text.includes(part));
+
+function checkOutputs(outputs: Output[]) {
+  requireThat(
+    Array.isArray(outputs) &&
+      outputs.length &&
+      outputs.every(
+        (item) =>
+          item &&
+          FILE.test(item.name) &&
+          !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(item.name) &&
+          !/\.$/.test(item.name) &&
+          (item.equals === undefined || words(item.equals)) &&
+          (item.firstLine === undefined || (words(item.firstLine) && !/[\r\n]/.test(item.firstLine))) &&
+          (item.contains === undefined || (Array.isArray(item.contains) && item.contains.every(words))) &&
+          (item.excludes === undefined || (Array.isArray(item.excludes) && item.excludes.every(words))) &&
+          (item.equals !== undefined || item.firstLine !== undefined || item.contains?.length),
+      ) &&
+      unique(outputs.map((item) => item.name.toLowerCase())),
+    "交付文件必须有唯一文件名和可执行的内容检查",
+  );
+}
+
+function checkConfig(c: Config) {
+  requireThat(
+    c.maxConcurrent === undefined || (positive(c.maxConcurrent) && c.maxConcurrent <= 32),
+    "项目并发上限必须为 1 到 32",
+  );
+  requireThat(words(c.goal) && typeof c.inputs === "string" && words(c.acceptance), "需要目标、输入和验收说明");
+  requireThat(c.cashBudget === undefined || c.cashBudget === 0, "此入口只支持现金预算为零的连接");
+  requireThat(
+    Array.isArray(c.entries) && c.entries.length && c.entries.every((e) => ID.test(e)) && unique(c.entries),
+    "需要已授权的入口编号",
+  );
+  requireThat(
+    object(c.pools) && Object.entries(c.pools).every(([k, v]) => ID.test(k) && positive(v)),
+    "调用次数上限需为正整数",
+  );
+  requireThat(
+    Array.isArray(c.routes) &&
+      c.routes.length &&
+      c.routes.every(
+        (r) =>
+          r &&
+          ID.test(r.id) &&
+          ID.test(r.use) &&
+          words(r.app) &&
+          Object.hasOwn(c.pools, r.pool) &&
+          (r.model === undefined || MODEL.test(r.model)) &&
+          (r.use !== "workbuddy" || !!r.model) &&
+          (r.program === undefined || words(r.program)) &&
+          (r.command === undefined || (Array.isArray(r.command) && r.command.length && r.command.every(words))) &&
+          (r.effort === undefined || /^[a-z]+$/.test(r.effort)) &&
+          (r.timeout === undefined || positive(r.timeout)),
+      ) &&
+      unique(c.routes.map((r) => r.id)),
+    "运行路线、模型或预算池无效",
+  );
+  requireThat(
+    c.routes.some((r) => r.id === c.manager),
+    "指定的经理路线未登记",
+  );
+  requireThat(
+    Array.isArray(c.tasks) &&
+      c.tasks.length &&
+      c.tasks.every(
+        (t) =>
+          t &&
+          ID.test(t.id) &&
+          words(t.goal) &&
+          typeof t.input === "string" &&
+          Array.isArray(t.dependencies) &&
+          (t.maxCalls === undefined || positive(t.maxCalls)),
+      ) &&
+      unique(c.tasks.map((t) => t.id)),
+    "任务编号、目标、输入、依赖或尝试上限无效",
+  );
+  requireThat(!c.direct || (c.routes.length === 1 && c.tasks.length === 1), "直接执行仅支持一个任务、一个模型");
+  for (const task of c.tasks) {
+    requireThat(
+      task.allowedRoutes === undefined ||
+        (Array.isArray(task.allowedRoutes) &&
+          task.allowedRoutes.length &&
+          task.allowedRoutes.every((id) => c.routes.some((r) => r.id === id))),
+      "任务指定的允许路线无效",
+    );
+  }
+  const seen = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (task: Task) => {
+    if (seen.has(task.id)) return;
+    requireThat(!visiting.has(task.id), "任务依赖存在循环");
+    visiting.add(task.id);
+    for (const id of task.dependencies) {
+      const depended = c.tasks.find((item) => item.id === id);
+      requireThat(depended, `任务 ${task.id} 的依赖 ${id} 未登记`);
+      visit(depended);
+    }
+    visiting.delete(task.id);
+    seen.add(task.id);
+  };
+  for (const task of c.tasks) {
+    checkOutputs(task.outputs);
+    visit(task);
+  }
+  const names = c.tasks.flatMap((t) => t.outputs.map((o) => o.name));
+  requireThat(unique(names.map((name) => name.toLowerCase())), "每个交付文件只能由一张任务单负责");
+  requireThat(
+    c.joint === undefined ||
+      (Array.isArray(c.joint) && c.joint.every((j) => j && names.includes(j.file) && words(j.contains))),
+    "联合检查引用了无效的交付文件",
+  );
+}
+
+function approve(s: State, input: Omit<Approval, "id" | "decision">) {
+  if (s.approvals.some((a) => a.task === input.task && a.kind === input.kind && !a.decision)) return;
+  s.approvals.push({ ...input, id: s.approvals.length + 1 });
+}
+
+function hold(s: State, task: string) {
+  return s.approvals.some((a) => a.task === task && !a.decision);
+}
+
+function tally(s: State) {
+  return Object.fromEntries(
+    Object.entries(s.config.pools).map(([id, limit]) => {
+      const attempts = s.attempts.filter((a) => a.route.pool === id);
+      const counted = attempts.filter((a) => a.status === "done" && a.launch !== "not-started");
+      const reserved = attempts.filter((a) => a.status !== "done").length;
+      const actual = (field: "input" | "output" | "cached" | "cost") => {
+        if (!counted.length) return null;
+        const known = counted.flatMap((a) => a.result?.usage?.[field] ?? []);
+        return {
+          reported: known.length ? known.reduce((x, y) => x + y, 0) : null,
+          unknownAttempts: counted.length - known.length,
+        };
+      };
+      return [
+        id,
+        {
+          limit,
+          reserved,
+          spent: counted.length,
+          subscription: null,
+          inputTokens: actual("input"),
+          outputTokens: actual("output"),
+          cachedInputTokens: actual("cached"),
+          reportedUsd: actual("cost"),
+          cashUsd: null,
+        },
+      ];
+    }),
+  );
+}
+
+function sourceInput(s: State, source: Source, kind: string, details: Omit<Input, keyof Source | "kind" | "at"> = {}) {
+  requireThat(s.config.entries.includes(source.entry) && words(source.actor) && words(source.id), "入口或身份未经授权");
+  const prior = s.inputs.find((item) => item.entry === source.entry && item.id === source.id);
+  if (prior) {
+    requireThat(
+      prior.actor === source.actor &&
+        prior.kind === kind &&
+        JSON.stringify([prior.task, prior.version, prior.data]) ===
+          JSON.stringify([details.task, details.version, details.data]),
+      "同一个输入编号已用于另一条指令",
+    );
+    return false;
+  }
+  s.inputs.push({ ...source, ...details, kind, at: new Date().toISOString() });
+  return true;
+}
+
+function route(s: State, id: string) {
+  const found = s.config.routes.find((r) => r.id === id);
+  requireThat(found, `路线未登记：${id}`);
+  return found;
+}
+
+function affected(s: State, root: Work) {
+  const ids = new Set([root.id]);
+  for (let previous = 0; ids.size !== previous;) {
+    previous = ids.size;
+    for (const task of s.tasks) if (task.dependencies.some((id) => ids.has(id))) ids.add(task.id);
+  }
+  return s.tasks.filter((task) => ids.has(task.id));
+}
+
+function revise(s: State, task: Work, patch: Revision) {
+  for (const item of affected(s, task)) {
+    const independent = item === task;
+    if (independent) {
+      const reusable = { ...item.reuse, ...item.accepted };
+      item.goal = patch.goal;
+      if (patch.input !== undefined) item.input = patch.input;
+      item.regenerateFrom = {
+        ...item.regenerateFrom,
+        ...Object.fromEntries((patch.regenerate ?? []).map((name) => [name, item.version + 1])),
+      };
+      item.outputs = patch.outputs;
+      item.reuse = Object.fromEntries(
+        item.outputs.flatMap((o) =>
+          !patch.regenerate?.includes(o.name) && passes(o, reusable[o.name]) ? [[o.name, reusable[o.name]]] : [],
+        ),
+      );
+    } else {
+      delete item.reuse;
+    }
+    item.version++;
+    item.versions.push({ version: item.version, goal: item.goal, outputs: item.outputs });
+    delete item.accepted;
+    delete item.problem;
+    delete item.retry;
+    for (const approval of s.approvals.filter((a) => a.task === item.id && !a.decision))
+      approval.decision = "superseded";
+  }
+  for (const a of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision)) a.decision = "superseded";
+  delete s.delivery;
+  delete s.evidence;
+  delete s.confirmed;
+  delete s.review;
+  s.status = s.status === "planning" ? "planning" : "working";
+}
+
+function evaluate(s: State) {
+  if (s.status === "planning" || (s.status === "blocked" && !s.tasks.every((t) => t.route))) return;
+  for (const task of s.tasks) {
+    if (
+      !task.accepted &&
+      !task.cancelled &&
+      !hold(s, task.id) &&
+      !s.attempts.some((a) => a.task === task.id && a.status !== "done") &&
+      task.dependencies.every((id) => s.tasks.find((t) => t.id === id)?.accepted) &&
+      task.outputs.every((o) => passes(o, task.reuse?.[o.name]))
+    )
+      task.accepted = task.reuse;
+  }
+  if (!s.tasks.every((t) => t.accepted && !t.cancelled && !hold(s, t.id))) {
+    delete s.delivery;
+    delete s.evidence;
+    s.status = "working";
+    return;
+  }
+  const files = Object.assign({}, ...s.tasks.map((t) => t.accepted)) as Record<string, string>;
+  const missing = (s.config.joint ?? []).filter((j) => !files[j.file]?.includes(j.contains));
+  if (missing.length) {
+    s.status = "blocked";
+    approve(s, {
+      kind: "quality",
+      task: ACCEPT,
+      question: "联合检查失败。哪些任务需要修改？",
+      evidence: missing,
+      options: [{ id: "revise", quality: "按原验收条件修改相关任务", calls: 1 }],
+      recommendation: "revise",
+    });
+    return;
+  }
+  if (s.config.finalReview && s.review !== true) {
+    s.status = s.review === false ? "blocked" : "working";
+    return;
+  }
+  if (s.config.humanAcceptance && !s.confirmed) {
+    s.status = "awaiting-acceptance";
+    approve(s, {
+      kind: "acceptance",
+      task: ACCEPT,
+      question: "各项检查已通过，是否接受交付？",
+      evidence: Object.keys(files),
+      options: [
+        { id: "accept", quality: "接受当前交付", calls: 0 },
+        { id: "revise", quality: "保留证据并修改相关任务", calls: 1 },
+      ],
+      recommendation: "accept",
+    });
+    return;
+  }
+  s.delivery = files;
+  s.evidence = [
+    ...s.tasks.flatMap((t) => t.outputs.map((o) => `${t.id} v${t.version} / ${o.name} 通过内容检查`)),
+    ...(s.config.joint ?? []).map((j) => `${j.file} 通过联合检查`),
+    ...(s.review ? ["经理复核通过"] : []),
+    ...(s.confirmed ? ["负责人确认通过"] : []),
+  ];
+  s.status = "accepted";
+}
+
+export class Project {
+  db: DatabaseSync;
+  constructor(root: string) {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(join(root, "project.db"));
+    this.db.exec(
+      "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS project (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL)",
+    );
+  }
+  close() {
+    this.db.close();
+  }
+  create(config: Config, source: Source) {
+    checkConfig(config);
+    const s: State = {
+      config,
+      inputs: [],
+      status: config.direct ? "working" : "planning",
+      attempts: [],
+      approvals: [],
+      tasks: config.tasks.map((task) => ({
+        ...task,
+        priority: 0,
+        version: 1,
+        ...(config.direct && { route: config.manager, reason: "负责人指定直接执行" }),
+        versions: [{ version: 1, goal: task.goal, outputs: task.outputs }],
+      })),
+    };
+    sourceInput(s, source, "start", { version: 1 });
+    this.db.prepare("INSERT INTO project VALUES (1, ?)").run(JSON.stringify(s));
+  }
+  static validate(config: Config) {
+    checkConfig(config);
+  }
+  private stored() {
+    const row = this.db.prepare("SELECT state FROM project WHERE id=1").get();
+    requireThat(row, "项目尚未创建");
+    return String(row.state);
+  }
+  private read(): State {
+    return JSON.parse(this.stored());
+  }
+  private change<T>(step: (s: State) => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const before = this.stored();
+      const state: State = JSON.parse(before);
+      const result = step(state);
+      const after = JSON.stringify(state);
+      if (before !== after) this.db.prepare("UPDATE project SET state=? WHERE id=1").run(after);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  state() {
+    const s = this.read();
+    return { ...s, budget: tally(s) };
+  }
+  note(source: Source, data: string) {
+    this.change((s) => sourceInput(s, source, "reference", { data }));
+  }
+  update(source: Source, id: string, version: number, patch: Revision) {
+    this.change((s) => {
+      const task = s.tasks.find((t) => t.id === id);
+      requireThat(task, "任务未登记");
+      requireThat(
+        words(patch.goal) && (patch.input === undefined || typeof patch.input === "string"),
+        "需要新的任务目标，输入可选",
+      );
+      checkOutputs(patch.outputs);
+      requireThat(
+        patch.regenerate === undefined ||
+          (Array.isArray(patch.regenerate) &&
+            patch.regenerate.every((name) => patch.outputs.some((o) => o.name === name))),
+        "重做文件必须属于该任务",
+      );
+      requireThat(
+        JSON.stringify(task.outputs.map((o) => o.name).sort()) ===
+          JSON.stringify(patch.outputs.map((o) => o.name).sort()),
+        "修订须沿用任务的交付文件归属",
+      );
+      if (!sourceInput(s, source, "update", { task: id, version, data: patch })) return;
+      if (task.version !== version) {
+        const existing = s.approvals.find((a) => !a.decision && a.task === id && a.kind === "conflict");
+        if (existing) {
+          const evidence = existing.evidence as {
+            pending: { option: string; patch: Revision; source: Source; baseVersion: number }[];
+          };
+          const option = `apply-${evidence.pending.length + 1}`;
+          evidence.pending.push({ option, patch, source, baseVersion: version });
+          existing.options.push({ id: option, quality: "采用这份修改并重新检查", calls: 1 });
+          evaluate(s);
+          return;
+        }
+        approve(s, {
+          kind: "conflict",
+          task: id,
+          question: "当前要求与另一入口提交的旧版本修改冲突。保留哪份？",
+          evidence: { current: task.version, pending: [{ option: "apply-1", patch, source, baseVersion: version }] },
+          options: [
+            { id: "keep", quality: "保留当前要求", calls: 0 },
+            { id: "apply-1", quality: "采用修改并重新检查", calls: 1 },
+          ],
+          recommendation: "keep",
+        });
+        evaluate(s);
+        return;
+      }
+      revise(s, task, patch);
+      evaluate(s);
+    });
+  }
+  decide(source: Source, id: number, decision: string) {
+    this.change((s) => {
+      const approval = s.approvals.find((a) => a.id === id);
+      requireThat(approval && approval.options.some((o) => o.id === decision), "审批编号或决定无效");
+      if (!sourceInput(s, source, "decision", { task: approval.task, data: { id, decision } })) return;
+      requireThat(!approval.decision, "此审批已结束");
+      approval.decision = decision;
+      if (decision === "increase") {
+        const selected = route(s, s.tasks.find((t) => t.id === approval.task)?.route ?? s.config.manager);
+        const { pool, deficit } = approval.evidence as { pool: string; deficit: number };
+        requireThat(pool === selected.pool, "预算池已改变，请重新核对审批");
+        s.config.pools[pool] += Math.min(deficit, Math.max(0, this.shortage(s, selected, approval.task).deficit));
+      }
+      const task = s.tasks.find((t) => t.id === approval.task);
+      if (decision === "pause" && task) task.paused = true;
+      if (decision === "pause" && !task) {
+        const question = s.questions?.find((item) => item.key === approval.task);
+        if (question) question.cancelled = true;
+        else s.status = "blocked";
+      }
+      if (decision.startsWith("apply-") && task) {
+        const { pending } = approval.evidence as { pending: { option: string; patch: Revision }[] };
+        revise(s, task, pending.find((item) => item.option === decision)!.patch);
+      }
+      if (decision === "accept") s.confirmed = true;
+      if (approval.kind === "acceptance" && decision === "revise") {
+        s.status = "blocked";
+        return;
+      }
+      if (decision !== "pause") evaluate(s);
+    });
+  }
+  control(
+    source: Source,
+    id: string,
+    action: "pause" | "resume" | "cancel" | "priority" | "retry",
+    value?: number | { route: string; change: string },
+  ) {
+    this.change((s) => {
+      const task = s.tasks.find((t) => t.id === id);
+      requireThat(task && ["pause", "resume", "cancel", "priority", "retry"].includes(action), "任务或操作无效");
+      if (!sourceInput(s, source, action, { task: id, version: undefined, data: value })) return;
+      if (action === "priority") {
+        requireThat(typeof value === "number" && Number.isSafeInteger(value), "优先级需为整数");
+        task.priority = value;
+      } else if (action === "cancel") {
+        for (const item of affected(s, task)) item.cancelled = true;
+        delete s.delivery;
+        delete s.evidence;
+        s.status = "working";
+      } else if (action === "retry") {
+        requireThat(
+          task.problem && object(value) && words(value.route) && words(value.change),
+          "重试需有上次失败原因、可用路线和本次改变",
+        );
+        route(s, value.route);
+        requireThat(!task.allowedRoutes || task.allowedRoutes.includes(value.route), "这条路线不在任务单允许范围内");
+        requireThat(
+          !s.attempts.some(
+            (a) =>
+              a.task === id &&
+              a.version === task.version &&
+              a.retry?.change === value.change &&
+              a.route.id === value.route,
+          ),
+          "这项重试调整已经用过",
+        );
+        const approval = s.approvals.find((a) => a.task === id && a.kind === "quality" && !a.decision);
+        if (approval) approval.decision = "retry";
+        task.retry = { reason: task.problem, change: value.change };
+        task.route = value.route;
+        task.reason = value.change;
+        delete task.problem;
+      } else {
+        task.paused = action === "pause";
+      }
+      evaluate(s);
+    });
+  }
+  private shortage(s: State, r: Route, id: string) {
+    const pool = tally(s)[r.pool];
+    const final =
+      s.config.finalReview &&
+      route(s, s.config.manager).pool === r.pool &&
+      id !== FINAL &&
+      !s.attempts.some((a) => a.task === FINAL && a.version === this.finalVersion(s))
+        ? 1
+        : 0;
+    const deficit = pool.reserved + pool.spent + final + 1 - pool.limit;
+    return { pool, deficit, final };
+  }
+  private reserve(s: State, r: Route, id: string) {
+    const { pool, deficit, final } = this.shortage(s, r, id);
+    if (deficit <= 0) return true;
+    approve(s, {
+      kind: "budget",
+      task: id,
+      question: `是否为 ${id} 的预算池增加 ${deficit} 次调用？`,
+      evidence: { pool: r.pool, deficit, used: pool.spent, reserved: pool.reserved, final, limit: pool.limit },
+      options: [
+        { id: "increase", quality: "继续完成当前验收范围", calls: deficit },
+        { id: "pause", quality: "暂停此项并保留现有产物", calls: 0 },
+      ],
+      recommendation: "increase",
+    });
+    return false;
+  }
+  enableGmail(source: Source) {
+    this.change((s) => {
+      if (!sourceInput(s, source, "gmail-enabled")) return;
+      if (!s.config.entries.includes("gmail")) s.config.entries.push("gmail");
+    });
+  }
+  ask(source: Source, text: string) {
+    return this.change((s) => {
+      requireThat(words(text) && text.length <= 1600, "给经理的问题需为 1 至 1600 字符");
+      const list = (s.questions ??= []);
+      const key = `@ask:${source.entry}:${source.id}`;
+      if (!sourceInput(s, source, "ask-manager", { task: key, data: text })) return key;
+      requireThat(
+        list.filter((q) => !q.cancelled && !s.attempts.some((a) => a.task === q.key && a.status === "done")).length <
+          10,
+        "待答问题已达上限",
+      );
+      list.push({ key, text });
+      return key;
+    });
+  }
+  changeManager(source: Source, id: string, change: string) {
+    this.change((s) => {
+      route(s, id);
+      requireThat(words(change) && !s.config.direct && s.status !== "accepted", "更换经理需要理由和未完成的经理项目");
+      if (!sourceInput(s, source, "manager", { data: { id, change } })) return;
+      requireThat(
+        !s.attempts.some((a) => [PLAN, FINAL].includes(a.task) && a.status !== "done"),
+        "经理尝试还未确认，先核实原会话",
+      );
+      const prior = s.attempts.findLast((a) => [PLAN, FINAL].includes(a.task));
+      requireThat(
+        id !== s.config.manager || (s.status === "blocked" && prior?.retry?.change !== change),
+        "需要不同路线或不同的失败处理方案",
+      );
+      s.managerRetry = { reason: prior?.report ?? prior?.result?.error ?? "负责人调整经理", change };
+      s.config.manager = id;
+      delete s.review;
+      for (const a of s.approvals.filter((a) => [PLAN, FINAL].includes(a.task) && !a.decision))
+        a.decision = "superseded";
+      s.status = s.tasks.every((t) => t.route) ? "working" : "planning";
+    });
+  }
+  private finalVersion(s: State) {
+    return s.tasks.reduce((n, t) => n + t.version, 0);
+  }
+  claim() {
+    return this.change((s) => {
+      for (const approval of s.approvals.filter((a) => a.kind === "budget" && !a.decision)) {
+        const selected = route(s, s.tasks.find((t) => t.id === approval.task)?.route ?? s.config.manager);
+        if (this.shortage(s, selected, approval.task).deficit <= 0) approval.decision = "superseded";
+      }
+      let id: string | undefined;
+      let task: Work | undefined;
+      if (s.status === "planning") {
+        id = PLAN;
+        if (s.attempts.some((a) => a.task === PLAN && (a.status !== "done" || !s.managerRetry)) || hold(s, PLAN))
+          id = undefined;
+      } else if (s.status === "working") {
+        task = [...s.tasks]
+          .sort((a, b) => b.priority - a.priority)
+          .find(
+            (t) =>
+              t.route &&
+              !t.paused &&
+              !t.cancelled &&
+              !t.accepted &&
+              !t.problem &&
+              !hold(s, t.id) &&
+              !s.attempts.some((a) => a.task === t.id && a.status !== "done") &&
+              t.dependencies.every((d) =>
+                s.tasks.some((dep) => dep.id === d && dep.accepted && !dep.cancelled && !hold(s, d)),
+              ) &&
+              this.canTry(s, t) &&
+              this.reserve(s, route(s, t.route), t.id),
+          );
+        if (!task) {
+          if (
+            !s.config.finalReview ||
+            !s.tasks.every((t) => t.accepted && !hold(s, t.id)) ||
+            s.attempts.some(
+              (a) =>
+                a.task === FINAL && (a.status !== "done" || (a.version === this.finalVersion(s) && !s.managerRetry)),
+            ) ||
+            hold(s, FINAL)
+          )
+            id = undefined;
+          else id = FINAL;
+        } else id = task.id;
+      }
+      if (!id) {
+        if (
+          s.attempts.some(
+            (a) => (a.task === PLAN || a.task === FINAL || a.task.startsWith("@ask:")) && a.status !== "done",
+          )
+        )
+          return;
+        const question = s.questions?.find(
+          (item) => !item.cancelled && !hold(s, item.key) && !s.attempts.some((a) => a.task === item.key),
+        );
+        if (!question) return;
+        const manager = route(s, s.config.manager);
+        if (!this.reserve(s, manager, question.key)) return;
+        const attempt: Attempt = {
+          run: s.attempts.length + 1,
+          task: question.key,
+          version: 1,
+          route: manager,
+          reason: "负责人通过已授权入口向经理提问",
+          outputs: [],
+          status: "reserved",
+          at: new Date().toISOString(),
+          dependencyVersions: {},
+          goal: s.config.goal,
+          input: JSON.stringify({
+            question: question.text,
+            status: s.status,
+            acceptance: s.config.acceptance,
+            approvals: s.approvals
+              .filter((a) => !a.decision)
+              .map((a) => ({ id: a.id, task: a.task, question: a.question })),
+            tasks: s.tasks.map((t) => ({ id: t.id, version: t.version, passed: !!t.accepted, problem: t.problem })),
+            answers: s.attempts
+              .filter((a) => a.task.startsWith("@ask:") && a.report)
+              .slice(-3)
+              .map((a) => ({ question: s.questions?.find((q) => q.key === a.task)?.text, answer: a.report })),
+          }),
+        };
+        s.attempts.push(attempt);
+        return attempt;
+      }
+      const selected = route(s, task?.route ?? s.config.manager);
+      if (!task && !this.reserve(s, selected, id)) return;
+      const version = task?.version ?? (id === FINAL ? this.finalVersion(s) : 1);
+      const deps = s.tasks.filter((t) =>
+        (task?.dependencies ?? (id === FINAL ? s.tasks.map((w) => w.id) : [])).includes(t.id),
+      );
+      const attempt: Attempt = {
+        run: s.attempts.length + 1,
+        task: id,
+        version,
+        route: selected,
+        status: "reserved",
+        at: new Date().toISOString(),
+        reason: task?.reason ?? "负责人指定的经理",
+        outputs: task?.outputs.filter((o) => !passes(o, task!.reuse?.[o.name])) ?? [],
+        dependencyVersions: Object.fromEntries(deps.map((d) => [d.id, d.version])),
+        goal: task?.goal ?? s.config.goal,
+        input: task
+          ? JSON.stringify({
+              input: task.input,
+              dependencies: Object.fromEntries(deps.map((d) => [d.id, d.accepted])),
+              reuse: task.reuse,
+              previous: s.attempts.findLast((a) => a.task === id && a.artifact)?.artifact,
+            })
+          : id === FINAL
+            ? JSON.stringify(Object.assign({}, ...deps.map((d) => d.accepted)))
+            : s.config.inputs,
+        ...((task?.retry ?? (!task && s.managerRetry)) && { retry: task?.retry ?? s.managerRetry }),
+      };
+      s.attempts.push(attempt);
+      if (!task) delete s.managerRetry;
+      return attempt;
+    });
+  }
+  private canTry(s: State, task: Work) {
+    const used = s.attempts.filter(
+      (a) => a.task === task.id && a.version === task.version && a.launch !== "not-started",
+    ).length;
+    if (used < (task.maxCalls ?? 2)) return true;
+    this.failure(s, task.id, "本版本已达到任务调用上限");
+    return false;
+  }
+  started(run: number, session: string) {
+    this.change((s) => {
+      const attempt = s.attempts.find((a) => a.run === run);
+      if (attempt && attempt.status !== "done") {
+        attempt.launch = "started";
+        attempt.result = { outcome: "nothing", session };
+      }
+    });
+  }
+  uncertain(run: number, result: Result) {
+    this.change((s) => {
+      const a = s.attempts.find((item) => item.run === run);
+      if (a && a.status !== "done") {
+        a.status = "unknown";
+        a.result = { ...result, session: result.session ?? a.result?.session };
+      }
+    });
+  }
+  cancellations() {
+    const s = this.read();
+    return s.attempts
+      .filter((a) => a.status === "reserved" && s.tasks.some((t) => t.id === a.task && t.cancelled))
+      .map((a) => a.run);
+  }
+  recover(held: number[]) {
+    this.change((s) => {
+      for (const a of s.attempts) if (a.status === "reserved" && !held.includes(a.run)) a.status = "unknown";
+    });
+  }
+  private failure(s: State, id: string, reason: string) {
+    const task = s.tasks.find((t) => t.id === id);
+    if (task) task.problem = reason;
+    else s.status = "blocked";
+    approve(s, {
+      kind: "quality",
+      task: id,
+      question: `${id} 未通过，如何调整？`,
+      evidence: reason,
+      options: [
+        { id: "revise", quality: "根据证据调整要求或重试方案", calls: 1 },
+        { id: "pause", quality: "保留现有证据并暂停", calls: 0 },
+      ],
+      recommendation: "revise",
+    });
+  }
+  receive(
+    run: number,
+    result: Result,
+    payload: unknown,
+    launch?: Attempt["launch"],
+    proof?: { source: Source; evidence: string },
+  ) {
+    this.change((s) => {
+      const a = s.attempts.find((item) => item.run === run);
+      requireThat(a, "执行尝试未登记");
+      if (proof) {
+        requireThat(words(proof.evidence), "请提供核对原会话得到的证据");
+        if (
+          !sourceInput(s, proof.source, "reconcile", {
+            task: a.task,
+            version: a.version,
+            data: { run, evidence: proof.evidence, result, launch },
+          })
+        )
+          return;
+        requireThat(a.status === "unknown", "只能人工确认执行状态待确认的尝试");
+      }
+      if (a.status === "done") return;
+      a.status = "done";
+      a.finished = new Date().toISOString();
+      a.result = { ...result, session: result.session ?? a.result?.session };
+      a.launch = launch ?? a.launch;
+      const body = object(payload) ? payload : {};
+      if (words(body.report)) a.report = body.report.slice(0, 2000);
+      if (launch === "not-started" && proof && a.task === PLAN) {
+        s.managerRetry = { reason: proof.evidence, change: "已确认原尝试没有执行，从保存的项目状态启动" };
+        s.status = "planning";
+        return;
+      }
+      if (a.task.startsWith("@ask:")) return;
+      if (a.task === PLAN) {
+        const proposed = body.tasks;
+        if (
+          result.outcome !== "done" ||
+          !Array.isArray(proposed) ||
+          proposed.length !== s.tasks.length ||
+          !proposed.every(
+            (t) =>
+              object(t) &&
+              words(t.id) &&
+              words(t.route) &&
+              words(t.reason) &&
+              s.tasks.some(
+                (w) =>
+                  w.id === t.id && (w.allowedRoutes ?? s.config.routes.map((r) => r.id)).includes(t.route as string),
+              ) &&
+              s.config.routes.some((r) => r.id === t.route),
+          ) ||
+          !unique(proposed.map((t) => t.id))
+        ) {
+          return this.failure(s, a.task, result.error ?? "经理没有给出符合任务和路线清单的派单方案");
+        }
+        for (const item of proposed) {
+          const task = s.tasks.find((w) => w.id === item.id)!;
+          task.route = item.route;
+          task.reason = item.reason.slice(0, 500);
+        }
+        s.status = "working";
+      } else if (a.task === FINAL) {
+        if (a.version !== this.finalVersion(s)) return;
+        s.review = result.outcome === "done" && body.pass === true && words(body.report);
+        if (!s.review) this.failure(s, a.task, a.report ?? result.error ?? "经理复核没有给出通过证据");
+      } else {
+        const task = s.tasks.find((item) => item.id === a.task)!;
+        if (task.cancelled) return;
+        if (object(body.artifact)) {
+          const artifact = body.artifact;
+          a.artifact = Object.fromEntries(
+            a.outputs.flatMap((o) =>
+              words(artifact[o.name]) && (artifact[o.name] as string).length <= 64000
+                ? [[o.name, artifact[o.name]]]
+                : [],
+            ),
+          ) as Record<string, string>;
+        }
+        const valid =
+          result.outcome === "done"
+            ? Object.fromEntries(
+                a.outputs.flatMap((o) => (passes(o, a.artifact?.[o.name]) ? [[o.name, a.artifact![o.name]]] : [])),
+              )
+            : {};
+        const sameDependencies = task.dependencies.every(
+          (id) => s.tasks.find((t) => t.id === id)?.version === a.dependencyVersions[id],
+        );
+        if (sameDependencies) {
+          const latest = Object.fromEntries(
+            task.outputs.flatMap((o) =>
+              a.version >= (task.regenerateFrom?.[o.name] ?? 0) && passes(o, valid[o.name])
+                ? [[o.name, valid[o.name]]]
+                : [],
+            ),
+          );
+          task.reuse = { ...latest, ...task.reuse };
+        }
+        if (task.version === a.version) {
+          if (sameDependencies && a.outputs.every((o) => Object.hasOwn(valid, o.name))) task.accepted = task.reuse;
+          else this.failure(s, task.id, result.error ?? "交付物没有通过本版内容检查");
+        }
+      }
+      evaluate(s);
+    });
+  }
+}
