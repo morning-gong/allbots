@@ -104,6 +104,14 @@ export async function capability(route: Route) {
   }
 }
 
+function reviewRequest(attempt: Attempt, acceptance: string) {
+  const source = JSON.parse(attempt.input) as Record<string, unknown>;
+  // Old stored attempts carried only a filename map. Current ones already contain an artifacts section.
+  const packet =
+    source && typeof source.artifacts === "object" && source.artifacts !== null ? source : { artifacts: source };
+  return { ...packet, goal: attempt.goal, acceptance, previousDecision: attempt.retry };
+}
+
 function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
   const { route, task, version } = attempt;
   const request = task.startsWith("@ask:")
@@ -150,12 +158,7 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
                     ]
                   : []),
                 '作为项目经理逐项检查最终交付和验收要求。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
-                JSON.stringify({
-                  goal: attempt.goal,
-                  acceptance: config.acceptance,
-                  artifacts: JSON.parse(attempt.input),
-                  previousDecision: attempt.retry,
-                }),
+                JSON.stringify(reviewRequest(attempt, config.acceptance)),
               ]
             : [
                 '根据任务单交付 UTF-8 文本。不调用工具。成功时只返回 JSON {"artifact":{"文件名":"完整内容"},"report":"验证结果"}。',
