@@ -27,6 +27,7 @@ import {
   type CodeValidationPreparation,
 } from "./source-review.ts";
 import { captureSourceEvidence, verifySourceEvidence } from "./source-evidence.ts";
+import { localActor } from "./local-actor.ts";
 import {
   recommendModelRoute,
   routeFingerprint,
@@ -39,8 +40,11 @@ import { evidenceIndex } from "./memory-evidence.ts";
 import { validateMemoryClaims, type MemoryClaim } from "./memory-claims.ts";
 import {
   captureIdeaBasis,
+  codingAdditionAvailable,
   dynamicIdeaLimit,
   ideaBasisCurrent,
+  ideaPriority,
+  supportsCodingRoute,
   validateDynamicIntentPolicy,
   validateManagerIdeaAdvice,
   validateUserIdea,
@@ -498,7 +502,7 @@ function currentSuggestions(s: State, task: string, version: number) {
       !["dismissed", "stale", "applied"].includes(i.status),
   );
 }
-function validateTaskAppend(s: State, task: Task, routeId: string): Route {
+function validateTaskAppend(s: State, task: Task, routeId: string, coding?: true): Route {
   requireThat(!s.config.direct && s.status !== "planning", "Cannot add tasks before planning or in direct mode");
   if (s.planningCaps)
     requireThat(
@@ -509,11 +513,21 @@ function validateTaskAppend(s: State, task: Task, routeId: string): Route {
   requireThat(selected.id !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
   requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
   requireThat(producerAllowed(s.config, task, selected.id), "Route conflicts with the owner model routing policy");
-  checkConfig({ ...s.config, tasks: [...s.tasks, task] });
+  let workspace = s.config.workspace;
+  if (coding === true) {
+    requireThat(
+      workspace && codingAdditionAvailable(s.config) && supportsCodingRoute(selected.use),
+      "Coding addition requires the owner's existing pinned workspace and independent source/human review",
+    );
+    // The proposal cannot provide a repository, base or a new route. Validate the entire prospective
+    // project (including pinnedRoot and every allowed editing route) before exposing an approval.
+    workspace = { ...workspace, tasks: [...workspace.tasks, task.id] };
+  }
+  checkConfig({ ...s.config, tasks: [...s.tasks, task], workspace });
   return selected;
 }
-function appendTask(s: State, task: Task, routeId: string, reason: string) {
-  const selected = validateTaskAppend(s, task, routeId);
+function appendTask(s: State, task: Task, routeId: string, reason: string, coding?: true) {
+  const selected = validateTaskAppend(s, task, routeId, coding);
   s.config.tasks.push(task);
   s.tasks.push({
     ...task,
@@ -523,6 +537,7 @@ function appendTask(s: State, task: Task, routeId: string, reason: string) {
     reason,
     versions: [{ version: 1, goal: task.goal, outputs: task.outputs }],
   });
+  if (coding === true) s.config.workspace = { ...s.config.workspace!, tasks: [...s.config.workspace!.tasks, task.id] };
   for (const a of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision)) a.decision = "superseded";
   delete s.review;
   delete s.confirmed;
@@ -1503,6 +1518,10 @@ export class Project {
     return this.change((s) => {
       const item = s.ideas?.find((i) => i.key === key);
       requireThat(item && item.proposal, "Unknown idea proposal");
+      requireThat(
+        item.proposal.advice.action !== "add" || item.proposal.advice.coding !== true || decision === "dismiss",
+        "Coding additions require the original local owner, exact proposal hash and pinned-workspace acknowledgement",
+      );
       if (!sourceInput(s, source, "idea-decision", { task: key, data: { sha256, decision } })) return item;
       requireThat(
         item.status === "awaiting-decision" && item.proposal.sha256 === sha256 && ideaBasisCurrent(item.basis, s),
@@ -1540,6 +1559,62 @@ export class Project {
       item.status = "applied";
       item.decision = decision;
       approval.decision = decision;
+      evaluate(s);
+      return item;
+    });
+  }
+  /** Only the original local project's owner can explicitly extend its already pinned coding scope. */
+  adoptCodingIdea(source: Source, key: string, sha256: string, acknowledgePinnedWorkspace: true) {
+    return this.change((s) => {
+      // The first configured entry can be a delegate. Bind the trusted local operation to the
+      // actual immutable start record and local actor metadata, not the name of an entry/connector.
+      const starts = s.inputs.filter((input) => input.kind === "start");
+      const start = starts.length === 1 ? starts[0] : undefined;
+      requireThat(
+        start && source.entry === start.entry && source.actor === start.actor && source.actor === localActor(),
+        "Coding additions require the original local project owner",
+      );
+      requireThat(acknowledgePinnedWorkspace === true, "Explicit pinned-workspace acknowledgement required");
+      requireThat(
+        typeof source.id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,119}$/.test(source.id),
+        "Invalid stable local approval ID",
+      );
+      const item = s.ideas?.find((i) => i.key === key);
+      requireThat(
+        item?.proposal?.advice.action === "add" && item.proposal.advice.coding === true,
+        "Unknown coding addition proposal",
+      );
+      if (!sourceInput(s, source, "idea-code-adopt", { task: key, data: { sha256, acknowledgePinnedWorkspace } }))
+        return item;
+      requireThat(
+        item.status === "awaiting-decision" && item.proposal.sha256 === sha256 && ideaBasisCurrent(item.basis, s),
+        "Coding idea proposal is stale or not the exact current hash",
+      );
+      const approval = s.approvals.find((a) => a.task === key && a.kind === "idea" && !a.decision);
+      requireThat(
+        approval && approval.options.some((o) => o.id === "adopt-code"),
+        "Unregistered local coding approval",
+      );
+      const checked = validateManagerIdeaAdvice(item.proposal.advice, item.request, item.basis, s, ideaCounters(s));
+      requireThat(
+        checked.sha256 === sha256 &&
+          !checked.autoAddEligible &&
+          checked.advice.action === "add" &&
+          checked.advice.coding === true,
+        "Coding idea proposal changed or is not explicitly local-only",
+      );
+      // Revalidate the full prospective pinned config inside this transaction. No worktree is
+      // created here and no budget is expanded; the ordinary claim/worker gate owns dispatch.
+      appendTask(
+        s,
+        checked.advice.newTask,
+        checked.advice.route,
+        "Local owner approved pinned coding idea " + key,
+        true,
+      );
+      item.status = "applied";
+      item.decision = "adopt-code";
+      approval.decision = "adopt-code";
       evaluate(s);
       return item;
     });
@@ -2027,7 +2102,9 @@ export class Project {
   private claimIdea(s: State, options: RoutingOptions): Attempt | undefined {
     if (s.status === "planning" || controlActive(s)) return;
     let stale = false;
-    for (const item of s.ideas ?? []) {
+    // Stable sort on the append-only receipt order gives FIFO ties without changing the durable
+    // history or interrupting an already reserved/unconfirmed control or executor attempt.
+    for (const item of [...(s.ideas ?? [])].sort((a, b) => ideaPriority(b.request) - ideaPriority(a.request))) {
       if (item.status !== "queued" || hold(s, item.key)) continue;
       const target = item.request.targetTask && s.tasks.find((t) => t.id === item.request.targetTask);
       if (item.request.targetTask && (!target || target.cancelled || target.version !== item.request.baseVersion)) {
@@ -2094,6 +2171,13 @@ export class Project {
           pools: tally(s),
           policy: s.config.dynamicIntent,
           planningCaps: s.planningCaps,
+          codingAddition: {
+            available: codingAdditionAvailable(s.config),
+            editableRoutes: s.config.routes
+              .filter((r) => producerAllowed(s.config, undefined, r.id) && supportsCodingRoute(r.use))
+              .map((r) => r.id),
+            localOwnerApprovalRequired: true,
+          },
         }),
       };
       item.attempt = attempt.run;
@@ -2845,13 +2929,14 @@ export class Project {
           );
           requireThat(
             proposal.advice.action !== "conflict" ||
-              proposal.advice.options.every((o) => !["dismiss", "adopt"].includes(o.id)),
+              proposal.advice.options.every((o) => !["dismiss", "adopt", "adopt-code"].includes(o.id)),
             "Conflict alternative IDs cannot use reserved decisions",
           );
           // Pure advice checks are necessary but not sufficient: the complete owner configuration can impose
           // additional constraints (e.g. shared-memory limits). Reject such a proposal before applying anything,
           // while settling the manager's authoritative terminal receipt exactly once.
-          if (proposal.advice.action === "add") validateTaskAppend(s, proposal.advice.newTask, proposal.advice.route);
+          if (proposal.advice.action === "add")
+            validateTaskAppend(s, proposal.advice.newTask, proposal.advice.route, proposal.advice.coding);
         } catch {
           item.status = "failed";
           item.detail = "Invalid or unauthorized manager advice; no task or authority changed.";
@@ -2867,6 +2952,7 @@ export class Project {
         }
         if (
           advice.action === "add" &&
+          advice.coding !== true &&
           proposal.autoAddEligible &&
           autoIdeaBudgetFits(s, advice.newTask, advice.route, a.routingFixture ? { allowOfflineFixture: true } : {})
         ) {
@@ -2878,6 +2964,9 @@ export class Project {
           return;
         }
         item.status = "awaiting-decision";
+        const coding = advice.action === "add" && advice.coding === true;
+        if (coding)
+          item.detail = "Pinned coding scope requires an explicit exact-hash approval by the original local owner.";
         if (advice.action === "add" && proposal.autoAddEligible && s.config.modelRouting)
           item.detail = "Automatic addition requires current verified route and budget proof; owner decision required.";
         const options =
@@ -2885,16 +2974,19 @@ export class Project {
             ? advice.options.map((o) => ({ id: o.id, quality: o.reason, calls: 1 }))
             : [
                 {
-                  id: "adopt",
-                  quality: "Apply the exact proposal after checking current requirements and budget",
+                  id: coding ? "adopt-code" : "adopt",
+                  quality: coding
+                    ? "Local owner acknowledges this exact task in the already pinned workspace; dispatch still needs budget and independent review"
+                    : "Apply the exact proposal after checking current requirements and budget",
                   calls: advice.action === "add" ? (advice.newTask.maxCalls ?? 2) : 1,
                 },
               ];
         approve(s, {
           kind: "idea",
           task: item.key,
-          question:
-            "Review the manager's proposed dynamic change; retain unaffected work. Use idea-decision with the exact hash.",
+          question: coding
+            ? "Local original owner only: review the exact coding proposal and acknowledge the existing pinned workspace using idea-code-adopt. No edit authority is granted yet."
+            : "Review the manager's proposed dynamic change; retain unaffected work. Use idea-decision with the exact hash.",
           evidence: {
             idea: item.key,
             sha256: proposal.sha256,
