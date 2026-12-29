@@ -150,7 +150,11 @@ test("WorkBuddy's scheduled long Unicode input reaches the offline CLI intact wi
       () => runner.tick(),
       () => JSON.stringify(project.state().attempts.map((a) => [a.status, a.result?.error])),
     );
-    assert.equal(project.state().status, "accepted", project.state().tasks[0].problem);
+    assert.equal(
+      project.state().status,
+      "accepted",
+      project.state().tasks[0].problem ?? "offline fixture did not pass",
+    );
     assert.equal(readFileSync(join(root, "handoff.txt"), "utf8"), input);
     assert.equal(project.state().attempts.length, 1);
   } finally {
