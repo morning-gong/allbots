@@ -21,6 +21,9 @@ when it is shorter. Omitted, extra, duplicate, or invented evidence blocks deliv
 address the issue. Verified evidence stays in the review attempt and is visible in `project status`.
 Checking quotes verifies provenance, **not** semantic correctness or that every word was read. Keep deterministic
 output checks and, for consequential decisions, `humanAcceptance`. Missing provider usage is unknown, not free.
+Custom command reviewers receive full inline evidence for small projects only. For a request above 8,000 UTF-8
+bytes that cannot use the indexed-file or stdin transport, the project blocks before launch rather than asking a
+reviewer to accept a clipped artifact.
 
 Offline reproducibility: `node --disable-warning=ExperimentalWarning --test tests/project-independent-review.test.ts`.
 The fixture runs the actual `project run` / `project status` CLI and workers with deterministic local model replacements.

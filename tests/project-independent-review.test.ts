@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Project, type Config } from "../plugins/project-manager/project.ts";
 import { checkedReviewEvidence } from "../plugins/project-manager/review-evidence.ts";
+import { scheduler } from "../plugins/project-manager/run.ts";
 
 const owner = { entry: "owner", actor: "owner", id: "start" };
 const sample = "The verified middle contains current data.";
@@ -71,6 +72,28 @@ test("review evidence checks every file once and supports genuinely small output
   assert.deepEqual(checkedReviewEvidence(files, good), good);
   for (const bad of [undefined, good.slice(0, 1), [good[0], good[0]], [good[0], { file: "brief.txt", quote: "o" }]])
     assert.equal(checkedReviewEvidence(files, bad), undefined);
+});
+
+test("an independent command reviewer does not launch on clipped long evidence", async () => {
+  const root = mkdtempSync(join(tmpdir(), "role-review-transport-"));
+  const p = new Project(root);
+  const runner = scheduler(p, root);
+  try {
+    const text = "prefix ".repeat(1800) + "proof at end";
+    p.create({ ...config, tasks: [{ ...task, outputs: [{ name: "one.txt", contains: ["proof at end"] }] }] }, owner);
+    p.receive(p.claim()!.run, { outcome: "done" }, { artifact: { "one.txt": text } }, "started");
+    await runner.tick();
+    const state = p.state();
+    const review = state.attempts.find((a) => a.task === "@review");
+    assert.equal(review?.launch, "not-started");
+    assert.match(review?.result?.error ?? "", /complete oversized evidence/);
+    assert.notEqual(state.status, "accepted");
+    assert.equal(state.budget.qa.spent, 0);
+  } finally {
+    runner.close();
+    p.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("public project run/status: planner, two producers, dependent synthesis and separate reviewer", () => {

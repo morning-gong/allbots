@@ -1102,7 +1102,7 @@ export class Project {
           : id === FINAL
             ? JSON.stringify(
                 reviewPacket({
-                  preserveFull: selected.use !== "command",
+                  preserveFull: selected.use !== "command" || s.config.reviewRoute !== undefined,
                   artifacts: Object.assign({}, ...deps.map((d) => d.accepted)) as Record<string, string>,
                   tasks: s.tasks.map((item) => upstreamSummary(s, item)),
                   plan: planSummary(s),

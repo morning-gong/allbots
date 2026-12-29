@@ -179,6 +179,16 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
                   retry: attempt.retry,
                 }),
               ];
+  if (
+    task === "@review" &&
+    config.reviewRoute &&
+    !["workbuddy", "codex", "claude", "antigravity"].includes(route.use) &&
+    Buffer.byteLength(request.join("\n"), "utf8") > 8000
+  ) {
+    throw new Error(
+      "Independent review blocked: this route has no verified transport for the complete oversized evidence. Use an indexed-file or stdin-capable reviewer.",
+    );
+  }
   if (["codex", "claude", "antigravity"].includes(route.use)) {
     const last = request.at(-1)!;
     const structured = JSON.parse(last);
