@@ -201,6 +201,23 @@ test("successful manager replanning retires its old failure and never dispatches
     );
   }));
 
+test("a failed final review still reserves the last call for an eventual review retry", () =>
+  fixture((p) => {
+    p.create({ ...config(), pools: { p: 4 }, finalReview: true }, owner("start"));
+    p.receive(p.claim()!.run, { outcome: "done" }, { tasks: [{ id: "one", route: "manager", reason: "fixture" }] });
+    finish(p, p.claim()!.run, "one");
+    const review = p.claim()!;
+    assert.equal(review.task, "@review");
+    p.receive(review.run, { outcome: "failed", error: "reviewer failed" }, undefined, "started");
+    const question = p.ask(owner("question"), "what went wrong?");
+    assert.equal(p.claim(), undefined);
+    const gate = p.state().approvals.find((a) => a.task === question && !a.decision)!;
+    assert.equal(gate.kind, "budget");
+    assert.equal((gate.evidence as { final: number; deficit: number }).final, 1);
+    assert.equal((gate.evidence as { deficit: number }).deficit, 1);
+    assert.equal(p.state().budget.p.spent, 3);
+  }));
+
 test("waiting for combined code validation is an owner action, not a manager-answer deadlock", () =>
   fixture((p, root) => {
     const repository = join(root, "repo");
