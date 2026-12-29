@@ -6,7 +6,8 @@
 // process is running; the one failure that may start a fresh session is a resume id ZCode doesn't know.
 import { execFileSync } from "node:child_process";
 import { commandLine } from "../../host/command.ts";
-import { findProgram, tail, type Adapter, type Reading, type Usage } from "../../worker/agents.ts";
+import { findProgram, tail, type Adapter, type Reading } from "../../worker/agents.ts";
+import { normalizedUsage } from "../../worker/usage.ts";
 
 const MODE = { read: "plan", edit: "edit", full: "yolo" } as const;
 
@@ -34,18 +35,9 @@ function lastJsonObject(text: string): any {
 }
 
 /** The provider's per-turn tokens. `inputTokens` already includes what came from its cache, as Codex's does. */
-function usageOf(value: any): Usage | undefined {
+function usageOf(value: any) {
   const raw = value?.usage;
-  if (!raw || typeof raw !== "object") return undefined;
-  const usage: Usage = {};
-  for (const [from, to] of [
-    ["inputTokens", "input"],
-    ["outputTokens", "output"],
-    ["cacheReadTokens", "cached"],
-  ] as const) {
-    if (typeof raw[from] === "number") usage[to] = raw[from];
-  }
-  return Object.keys(usage).length ? usage : undefined;
+  return normalizedUsage({ input: raw?.inputTokens, output: raw?.outputTokens, cached: raw?.cacheReadTokens });
 }
 
 export default {

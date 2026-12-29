@@ -783,7 +783,7 @@ test("session totals are counted once across resumed jobs and worker restarts", 
 test("a price given for the session and tokens given for the launch each count once", async () => {
   const hub = fakeHub();
   const turn = (cached: number, cost: number, resumed = true) =>
-    printing("mixed", resumed, { usage: { input: 2, output: 3, cached }, sessionUsage: { cost } });
+    printing("mixed", resumed, { usage: { input: 40000, output: 3, cached }, sessionUsage: { cost } });
   hub.jobs.push(turn(33335, 0.25, false));
   await until(worker(hub), () => hub.results.length === 1);
   hub.jobs.push(turn(33690, 0.75));
@@ -791,14 +791,14 @@ test("a price given for the session and tokens given for the launch each count o
   assert.deepEqual(
     hub.results.map((r) => r.usage),
     [
-      { input: 2, output: 3, cached: 33335, cost: 0.25 },
-      { input: 2, output: 3, cached: 33690, cost: 0.5 },
+      { input: 40000, output: 3, cached: 33335, cost: 0.25 },
+      { input: 40000, output: 3, cached: 33690, cost: 0.5 },
     ],
   );
   rmSync(join(home, "worker", "usage"), { recursive: true });
   hub.jobs.push(turn(34000, 1));
   await until(worker(hub), () => hub.results.length === 3);
-  assert.deepEqual(hub.results[2].usage, { input: 2, output: 3, cached: 34000 }, "only the price can't be known");
+  assert.deepEqual(hub.results[2].usage, { input: 40000, output: 3, cached: 34000 }, "only the price can't be known");
 });
 
 test("a launch read again after a restart subtracts where it began, not where the session has got to", async () => {

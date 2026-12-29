@@ -108,7 +108,7 @@ test("DSH: a completed turn's final text is its answer, with every step's tokens
   );
   assert.deepEqual(reading, {
     session: "session-1",
-    usage: { input: 12631, output: 6, cached: 5121 },
+    usage: { input: 12631, output: 6, cached: 5121, partial: ["input"] },
     started: true,
     finished: true,
     text: "好了",
@@ -125,7 +125,7 @@ test("DSH: a turn that's still going has no answer and no error", () => {
   assert.equal(reading.error, undefined, "still going isn't a failure");
   assert.deepEqual(reading, {
     session: "session-1",
-    usage: { input: 9, output: 1, cached: 2 },
+    usage: { input: 9, output: 1, cached: 2, partial: ["input"] },
     started: true,
   });
   // A turn has ended, but the run waits on its background work, which may start another: it isn't over until `final`.

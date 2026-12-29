@@ -4,6 +4,8 @@ import { existsSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { commandLine } from "../../host/command.ts";
 import type { Adapter, Reading } from "../../worker/agents.ts";
+import { mergeUsage } from "../../protocol/validate.ts";
+import { normalizedUsage, splitInputUsage } from "../../worker/usage.ts";
 
 const aliases = new Set(["auto", "default-model", "fast-model", "balanced-model", "primary-model", "deep-model"]);
 export const explicitModel = (value: string) =>
@@ -82,17 +84,15 @@ export function inspect(stdout: string, code: number | null): Reading {
       if (canonical && expected && models.delete(canonical)) models.add(expected);
       for (const key of billed) models.add(key);
       const usage = e.usage;
-      if (usage) {
-        seen.usage = Object.fromEntries(
-          [
-            ["input", usage.input_tokens],
-            ["output", usage.output_tokens],
-            ["cached", usage.cache_read_input_tokens],
-          ].filter(([, count]) => Number.isSafeInteger(count) && count >= 0),
-        );
-      }
-      if (typeof e.total_cost_usd === "number" && Number.isFinite(e.total_cost_usd) && e.total_cost_usd >= 0)
-        seen.usage = { ...seen.usage, cost: e.total_cost_usd };
+      seen.usage = mergeUsage(
+        splitInputUsage(
+          usage?.input_tokens,
+          usage?.cache_read_input_tokens,
+          usage?.cache_creation_input_tokens,
+          usage?.output_tokens,
+        ),
+        normalizedUsage({ cost: e.total_cost_usd }),
+      );
       if (e.subtype !== "success" || e.is_error === true)
         seen.error = "WorkBuddy 本轮未成功，请检查官方 CLI 的登录、模型授权和额度";
       else if (

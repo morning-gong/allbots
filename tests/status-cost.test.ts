@@ -76,6 +76,18 @@ test("nothing reported is said to be nothing reported, not zero; nothing run is 
   assert.equal(spendLine([], now, "Asia/Shanghai"), "今天      0 轮\n最近 7 天 0 轮");
 });
 
+test("partial usage and true reported zero stay visible without implying complete totals", () => {
+  const runs = [
+    ended("2026-11-03T01:00:00Z", { input: 40, output: 2, cost: 0, partial: ["input", "cost"] }),
+    ended("2026-11-03T01:30:00Z", { cached: 10 }),
+  ];
+  assert.equal(
+    spendLine(runs, now, "Asia/Shanghai"),
+    "今天      2 轮 · 52 Token（其中缓存 19%；2 轮未完整上报） · $0.00（1 轮没上报；1 轮未完整上报）\n" +
+      "最近 7 天 2 轮 · 52 Token（其中缓存 19%；2 轮未完整上报） · $0.00（1 轮没上报；1 轮未完整上报）",
+  );
+});
+
 test("only rounds that ended count: not one still going, one waiting to try again, or one stopped before it started", () => {
   const at = "2026-11-03T01:00:00Z";
   const runs = [
@@ -142,7 +154,7 @@ test("status includes runs beyond the first page, including old runs that finish
     { env: process.env },
   );
   assert.deepEqual(recent.stdout.split("\n").slice(1, 3), [
-    "今天      1 轮 · 1000 Token · $9.00",
-    "最近 7 天 1 轮 · 1000 Token · $9.00",
+    "今天      1 轮 · 1000 Token（1 轮未完整上报） · $9.00",
+    "最近 7 天 1 轮 · 1000 Token（1 轮未完整上报） · $9.00",
   ]);
 });

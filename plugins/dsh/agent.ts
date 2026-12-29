@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { commandLine } from "../../host/command.ts";
 import { findProgram, tail, type Adapter, type Reading, type Usage } from "../../worker/agents.ts";
 import { addUsage } from "../../protocol/validate.ts";
+import { splitInputUsage } from "../../worker/usage.ts";
 
 const PRESET = { read: "read-only", edit: "workspace-write", full: "danger-full-access" };
 const NOT_FINISHED = "DSH 没跑完这一轮";
@@ -21,14 +22,13 @@ const WHY_NOT: Record<string, string> = {
 /** dsh reports each step's tokens as inputTokens / outputTokens / cacheReadTokens / cacheWriteTokens. Its inputTokens
  * leave out the cache's reads and writes; `input` counts all of it, as Codex's does. */
 function stepUsage(reported: any): Usage | undefined {
-  if (!reported || typeof reported !== "object") return undefined;
-  const step: Usage = {};
-  const count = (value: unknown) => (typeof value === "number" ? value : 0);
-  if (typeof reported.inputTokens === "number")
-    step.input = reported.inputTokens + count(reported.cacheReadTokens) + count(reported.cacheWriteTokens);
-  if (typeof reported.outputTokens === "number") step.output = reported.outputTokens;
-  if (typeof reported.cacheReadTokens === "number") step.cached = reported.cacheReadTokens;
-  return Object.keys(step).length ? step : undefined;
+  return splitInputUsage(
+    reported?.inputTokens,
+    reported?.cacheReadTokens,
+    reported?.cacheWriteTokens,
+    reported?.outputTokens,
+    reported?.totalTokens,
+  );
 }
 
 export default {
@@ -58,12 +58,13 @@ export default {
       // A login shell's profile prints here too, and `null` is valid JSON.
       if (!event || typeof event !== "object") continue;
       if (event.type === "session" && typeof event.sessionId === "string") session = event.sessionId;
-      else if (event.type === "status" && event.phase === "step_end") usage = addUsage(usage, stepUsage(event.usage));
+      else if (event.type === "status" && event.phase === "step_end")
+        usage = addUsage(usage, stepUsage(event.usage) ?? {});
       else if (event.type === "final") final = event;
       // With --json a mistake in how it was started goes here and nowhere else.
       else if (event.type === "error" && typeof event.message === "string") failed = event.message;
     }
-    const reading: Reading = { ...(session && { session }), ...(usage && { usage }) };
+    const reading: Reading = { ...(session && { session }), ...(usage && Object.keys(usage).length && { usage }) };
     // It has this turn's prompt in a Session that's there. From here on the work may be half done, so a later turn goes
     // on in the same Session instead of starting over.
     if (session) reading.started = true;

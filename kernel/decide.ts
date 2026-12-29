@@ -499,9 +499,10 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
   const run = heldRun(draft, id, token, ["claimed", "unknown"]);
   const result = parseResult(given);
   const session = result.session ?? run.session;
-  const usage = result.usage
-    ? JSON.stringify(addUsage(run.usage ? JSON.parse(run.usage) : undefined, result.usage))
-    : run.usage;
+  // A failed earlier launch with no usage has an unknown cost, not a zero cost. The reported figures of subsequent
+  // attempts therefore remain lower bounds. Do not invent a receipt for a wholly unreported round.
+  const combined = addUsage(run.usage ? JSON.parse(run.usage) : run.attempts > 0 ? {} : undefined, result.usage ?? {});
+  const usage = combined && Object.keys(combined).length ? JSON.stringify(combined) : run.usage;
   put(draft, "runs", id, { last_issued: run.issued, last_result: hash, issued: null, session, usage });
   let rejected: Rejected[] = [];
   // Told to stop, one that failed first has stopped all the same: trying again would start what the owner ended.

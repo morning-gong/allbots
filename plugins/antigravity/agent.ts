@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { commandLine } from "../../host/command.ts";
 import { findProgram, tail, type Adapter, type Reading } from "../../worker/agents.ts";
+import { normalizedUsage } from "../../worker/usage.ts";
 
 export function agy(program?: string) {
   return (
@@ -47,15 +48,11 @@ export default {
         seen.finished = true;
         if (status === "SUCCESS" && typeof response === "string" && response.trim()) seen.text = response;
         else seen.error = typeof error === "string" ? error : "Antigravity 没有返回结果";
-        if (usage) {
-          seen.usage = Object.fromEntries(
-            [
-              ["input", usage.input_tokens],
-              ["output", usage.output_tokens],
-              ["cached", usage.cache_read_tokens],
-            ].filter(([, n]) => typeof n === "number" && n >= 0),
-          );
-        }
+        seen.usage = normalizedUsage({
+          input: usage?.input_tokens,
+          output: usage?.output_tokens,
+          cached: usage?.cache_read_tokens,
+        });
       } catch {}
     }
     if (!seen.finished && code !== null) seen.error = tail(stderr) || "Antigravity 没有留下完成记录";

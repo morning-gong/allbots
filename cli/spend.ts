@@ -5,18 +5,29 @@ const count = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFract
 /** To two places, a day on a cheap model would read as nothing at all. */
 const dollars = (amount: number) => (amount > 0 && amount < 0.01 ? "<$0.01" : `$${amount.toFixed(2)}`);
 
-function tally(label: string, { rounds, tokens, cached, cost, missingTokens, missingCost }: Spending) {
+function tally(
+  label: string,
+  { rounds, tokens, cached, cost, missingTokens, missingCost, reportedTokens, reportedCost }: Spending,
+) {
   if (!rounds) return `${label} 0 轮`;
   const notes = (...said: string[]) => (said.some(Boolean) ? `（${said.filter(Boolean).join("；")}）` : "");
   const missing = (silent: number) => (silent ? `${silent} 轮没上报` : "");
+  const incomplete = (n: number) => (n ? `${n} 轮未完整上报` : "");
+  const knownTokens = reportedTokens ?? rounds - missingTokens;
+  const knownCost = reportedCost ?? rounds - missingCost;
+  const silentTokens = rounds - knownTokens;
+  const silentCost = rounds - knownCost;
   // Read from a cache, a token costs a fraction of the price, so a total mostly made of them overstates the bill.
   // Rounds recorded before Claude's input took in its cache can make the share more than all of it; those say nothing.
   const fromCache = cached > 0 && cached <= tokens ? `其中缓存 ${Math.round((cached / tokens) * 100)}%` : "";
   const shownTokens =
-    missingTokens === rounds
+    knownTokens === 0
       ? "Token 没上报"
-      : `${count.format(tokens).replace(/(万|亿)/, " $1")} Token${notes(fromCache, missing(missingTokens))}`;
-  const shownCost = missingCost === rounds ? "费用没上报" : `${dollars(cost)}${notes(missing(missingCost))}`;
+      : `${count.format(tokens).replace(/(万|亿)/, " $1")} Token${notes(fromCache, missing(silentTokens), incomplete(missingTokens - silentTokens))}`;
+  const shownCost =
+    knownCost === 0
+      ? "费用没上报"
+      : `${dollars(cost)}${notes(missing(silentCost), incomplete(missingCost - silentCost))}`;
   return `${label} ${rounds} 轮 · ${shownTokens} · ${shownCost}`;
 }
 

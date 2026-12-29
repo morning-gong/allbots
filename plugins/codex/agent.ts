@@ -2,7 +2,8 @@
 // on disk, so a retry or an answer can go on in it, and the link opens it in the app.
 import { execFileSync } from "node:child_process";
 import { commandLine, powershell, psQuote } from "../../host/command.ts";
-import { findProgram, tail, type Adapter } from "../../worker/agents.ts";
+import { findProgram, tail, type Adapter, type Usage } from "../../worker/agents.ts";
+import { normalizedUsage } from "../../worker/usage.ts";
 
 const SANDBOX = { read: "read-only", edit: "workspace-write", full: "danger-full-access" };
 export const IN_THE_APP = [
@@ -48,7 +49,7 @@ export default {
     const seen: {
       text?: string;
       session?: string;
-      sessionUsage?: object;
+      sessionUsage?: Usage;
       error?: string;
       finished?: boolean;
       started?: boolean;
@@ -71,8 +72,14 @@ export default {
         // A reconnect is announced as an error event and then got over — it fell back to another transport and carried
         // on — so it isn't how the turn ended. A finished run was redone twelve times over one of these.
         delete seen.error;
-        const { input_tokens = 0, output_tokens = 0, cached_input_tokens = 0 } = event.usage ?? {};
-        seen.sessionUsage = { input: input_tokens, output: output_tokens, cached: cached_input_tokens };
+        // Codex's input already includes its cached portion. Missing fields are not measured zeros.
+        const usage = normalizedUsage({
+          input: event.usage?.input_tokens,
+          output: event.usage?.output_tokens,
+          cached: event.usage?.cached_input_tokens,
+        });
+        if (usage) seen.sessionUsage = usage;
+        else delete seen.sessionUsage;
       } else if (event.type === "turn.failed") {
         seen.finished = true;
         seen.error = event.error?.message || "Codex 没跑完这一轮";

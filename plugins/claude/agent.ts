@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { findProgram, tail, type Adapter } from "../../worker/agents.ts";
 import { readMessage, receiptBlock } from "../../worker/contract.ts";
+import { normalizedUsage, splitInputUsage } from "../../worker/usage.ts";
 
 const PERMISSIONS = { read: "plan", edit: "acceptEdits", full: "bypassPermissions" };
 
@@ -73,18 +74,14 @@ export default {
         : { ...known, error: tail(stderr || (messages.length ? "" : stdout)) || "没留下结果" };
     }
     // Its input_tokens leave out what was read from or written to the cache; `input` counts all of it, as Codex's does.
-    const usage = result.usage
-      ? {
-          input:
-            (result.usage.input_tokens ?? 0) +
-            (result.usage.cache_read_input_tokens ?? 0) +
-            (result.usage.cache_creation_input_tokens ?? 0),
-          output: result.usage.output_tokens ?? 0,
-          cached: result.usage.cache_read_input_tokens ?? 0,
-        }
-      : undefined;
+    const usage = splitInputUsage(
+      result.usage?.input_tokens,
+      result.usage?.cache_read_input_tokens,
+      result.usage?.cache_creation_input_tokens,
+      result.usage?.output_tokens,
+    );
     // Resumed, it goes on counting the price from the session so far, though its tokens start again.
-    const sessionUsage = result.total_cost_usd === undefined ? undefined : { cost: result.total_cost_usd };
+    const sessionUsage = normalizedUsage({ cost: result.total_cost_usd });
     const said = String(result.result ?? "");
     // A background task that ends after its answer calls the run back for another turn, and that turn's word replaces the
     // one that carried its receipt. What it asked of the hub is still what it wants, so the words stay the last turn's and

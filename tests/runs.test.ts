@@ -61,6 +61,19 @@ test("usage accumulates across attempts once, without inventing unreported field
   assert.deepEqual(usage, { input: 1200, output: 120, cost: 1.2 });
 });
 
+test("an unreported first attempt makes later measured figures partial without charging twice", () => {
+  clean();
+  ingest("app", note(1), at(0));
+  const first = claim("w1", at(0))!;
+  finish(first.run, first.token, { outcome: "failed" }, at(1));
+  const retry = claim("w1", at(6))!;
+  const done = { outcome: "done", usage: { input: 200, output: 20, cost: 0 } };
+  finish(retry.run, retry.token, done, at(7));
+  finish(retry.run, retry.token, done, at(8));
+  const usage = JSON.parse(one<{ usage: string }>("SELECT usage FROM runs WHERE id = ?", [first.run])!.usage);
+  assert.deepEqual(usage, { input: 200, output: 20, cost: 0, partial: ["input", "output", "cost"] });
+});
+
 test("work goes only to its agent's worker, once, with the rule and what to read", () => {
   clean();
   ingest("ops", alert("probe.public"), at(0));

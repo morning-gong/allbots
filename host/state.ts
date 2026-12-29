@@ -43,13 +43,22 @@ export type Spending = {
   cost: number;
   missingTokens: number;
   missingCost: number;
+  /** Counts with at least one reported amount, including partial lower bounds and explicit zero. Optional for old clients. */
+  reportedTokens?: number;
+  reportedCost?: number;
 };
 const SPENDING = `SELECT COUNT(*) AS rounds,
-  COALESCE(SUM(COALESCE(json_extract(usage, '$.input'), 0) + COALESCE(json_extract(usage, '$.output'), 0)), 0) AS tokens,
+  COALESCE(SUM(COALESCE(json_extract(usage, '$.input'), json_extract(usage, '$.cached'), 0) + COALESCE(json_extract(usage, '$.output'), 0)), 0) AS tokens,
   COALESCE(SUM(json_extract(usage, '$.cached')), 0) AS cached,
   COALESCE(SUM(json_extract(usage, '$.cost')), 0) AS cost,
-  COUNT(*) - COUNT(COALESCE(json_extract(usage, '$.input'), json_extract(usage, '$.output'))) AS missingTokens,
-  COUNT(*) - COUNT(json_extract(usage, '$.cost')) AS missingCost
+  COUNT(COALESCE(json_extract(usage, '$.input'), json_extract(usage, '$.output'), json_extract(usage, '$.cached'))) AS reportedTokens,
+  COUNT(json_extract(usage, '$.cost')) AS reportedCost,
+  COALESCE(SUM(CASE WHEN json_extract(usage, '$.input') IS NULL OR json_extract(usage, '$.output') IS NULL
+    OR EXISTS (SELECT 1 FROM json_each(usage, '$.partial') WHERE value IN ('input', 'output'))
+    THEN 1 ELSE 0 END), 0) AS missingTokens,
+  COALESCE(SUM(CASE WHEN json_extract(usage, '$.cost') IS NULL
+    OR EXISTS (SELECT 1 FROM json_each(usage, '$.partial') WHERE value = 'cost')
+    THEN 1 ELSE 0 END), 0) AS missingCost
   FROM runs WHERE finished_at >= ? AND (claimed_at IS NOT NULL OR usage IS NOT NULL)`;
 
 const COUNTS = `

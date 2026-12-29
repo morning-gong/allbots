@@ -24,15 +24,14 @@ import { HubError, type Hub } from "../protocol/client.ts";
 import { HOME } from "../host/home.ts";
 import { commandLine, processCommand } from "../host/command.ts";
 import type { Job } from "../protocol/job.ts";
-import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
+import { addUsage, mergeUsage, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
-import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
+import { loadUsage, saveUsage, usageDelta, ZERO_USAGE } from "./usage.ts";
 import { gitLocationVariable, isolatedCwd } from "./worktree.ts";
 import { windowsArgument, windowsSupervisor } from "./windows-supervisor.ts";
 
 const DEFAULT_RUNS = path.join(HOME, "worker", "runs");
-const NOTHING: Usage = { input: 0, output: 0, cached: 0, cost: 0 };
 const TIMEOUT_MINUTES = 180;
 /** A reader of the turn's end that doesn't exit is given this long. */
 const GRACE = 30_000;
@@ -107,10 +106,14 @@ function save(entry: Entry) {
 
 /** How far a launch took its session's total. One that didn't go on in that session started it from nothing. */
 function sessionRise(entry: Entry, { session, sessionUsage }: Reading) {
-  if (!session || !sessionUsage) return;
-  saveUsage(entry.job.agent.use, session, sessionUsage);
-  return usageDelta(sessionUsage, session === entry.resume ? entry.usageBaseline : NOTHING);
+  if (!sessionUsage) return;
+  if (session) saveUsage(entry.job.agent.use, session, sessionUsage);
+  if (!session && entry.resume) return;
+  return usageDelta(sessionUsage, session === entry.resume ? entry.usageBaseline : ZERO_USAGE);
 }
+
+// Keep an internal empty accumulator for an unreported launch, but omit it from the final receipt.
+const reported = (usage: Usage | undefined) => (usage && Object.keys(usage).length ? usage : undefined);
 
 /** What the agent's environment gets: never the hub's secrets, and nothing of a session the worker itself may be in. */
 function agentEnvironment(entry: Entry, excludedEnv?: RegExp) {
@@ -398,7 +401,7 @@ export function createWorker({
     const reading = read(original, adapter, 0);
     const { result } = resultFrom(readMessage(reading.text ?? ""), {
       session: reading.session ?? (adapter.link ? entry.session : undefined),
-      usage: entry.usage,
+      usage: reported(entry.usage),
     });
     const notice: Notice = {
       title: `「${entry.job.rule.name}」的回执读不懂`,
@@ -420,10 +423,11 @@ export function createWorker({
   function conclude(entry: Entry, adapter: Adapter, code: number | null) {
     // One ended because its turn was over but it wouldn't exit said what it had to say first.
     const seen = read(entry, adapter, entry.finishedAt ? 0 : code);
-    entry.usage = addUsage(addUsage(entry.usage, seen.usage), sessionRise(entry, seen));
+    const launchUsage = mergeUsage(seen.usage, sessionRise(entry, seen));
+    entry.usage = addUsage(entry.usage, launchUsage ?? {});
     const session = seen.session ?? (entry.turn > 0 ? madeUp(entry, adapter, seen) : undefined);
     if (seen.session) entry.session = seen.session;
-    const usage = entry.usage && { usage: entry.usage };
+    const usage = reported(entry.usage) && { usage: entry.usage };
     const known = session && { session };
     if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
     if (entry.why === "timeout" && !(managed && seen.finished && seen.text && !seen.error)) {
@@ -452,7 +456,7 @@ export function createWorker({
       return endWith(entry, { outcome: "failed", error: error.slice(0, 500), ...known, ...usage });
     }
     if (managed) return endWith(entry, { outcome: "done", ...known, ...usage });
-    const { result, problem } = resultFrom(readMessage(seen.text), { session, usage: entry.usage });
+    const { result, problem } = resultFrom(readMessage(seen.text), { session, usage: reported(entry.usage) });
     if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
     if (!problem) return endWith(entry, result);
     // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
