@@ -27,19 +27,113 @@ function boundedText(path: string, limit: number) {
   }
 }
 
-function isReceipt(task: string, value: unknown) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const body = value as Record<string, unknown>;
-  if (task === "@plan") return Array.isArray(body.tasks);
-  if (task === "@review") return typeof body.pass === "boolean";
-  if (task.startsWith("@triage:")) return typeof body.retry === "boolean";
-  if (task.startsWith("@ask:")) return typeof body.report === "string";
-  return !!body.artifact && typeof body.artifact === "object" && !Array.isArray(body.artifact);
+const object = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const words = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+const blockedKinds = new Set([
+  "adapter-error",
+  "timeout",
+  "invalid-output",
+  "acceptance-failed",
+  "blocked",
+  "dependency",
+  "permission",
+  "environment",
+]);
+type RecoveryAttempt = Pick<Attempt, "task" | "route" | "input">;
+
+function decisionPacket(input: string) {
+  try {
+    const value = JSON.parse(input);
+    return object(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isReceipt(attempt: RecoveryAttempt, value: unknown): "done" | "blocked" | undefined {
+  if (!object(value)) return;
+  const body = value;
+  const task = attempt.task;
+  // Mixing a successful artifact with a control turn or declared block is not a coherent terminal receipt.
+  if (task.startsWith("@") && ("artifact" in body || "blocked" in body)) return;
+  if (task === "@plan") return Array.isArray(body.tasks) ? "done" : undefined;
+  if (task === "@review") return typeof body.pass === "boolean" && words(body.report) ? "done" : undefined;
+  if (task === "@triage") {
+    if (
+      !words(body.task) ||
+      !words(body.report) ||
+      !words(body.action) ||
+      !["retry", "reroute", "human"].includes(body.action)
+    )
+      return;
+    const context = decisionPacket(attempt.input);
+    if (
+      !context ||
+      !Array.isArray(context.incidents) ||
+      !Array.isArray(context.tasks) ||
+      !Array.isArray(context.routes)
+    )
+      return;
+    const target = context.tasks.find((item) => object(item) && item.id === body.task);
+    if (
+      !object(target) ||
+      target.accepted !== false ||
+      !words(target.problem) ||
+      !context.incidents.some(
+        (item) =>
+          object(item) && item.task === body.task && item.version === target.version && item.status === "triaging",
+      ) ||
+      !Array.isArray(target.allowedRoutes)
+    )
+      return;
+    const selected = body.route === undefined ? target.route : body.route;
+    const permitted =
+      words(selected) &&
+      target.allowedRoutes.includes(selected) &&
+      context.routes.some((item) => object(item) && item.id === selected);
+    if (body.action === "human") return body.route === undefined || permitted ? "done" : undefined;
+    if (
+      !words(body.change) ||
+      !permitted ||
+      (body.action === "reroute" && (!words(body.route) || selected === target.route))
+    )
+      return;
+    return "done";
+  }
+  if (task.startsWith("@triage:")) {
+    const target = task.slice("@triage:".length);
+    const context = decisionPacket(attempt.input);
+    if (
+      !target ||
+      context?.task !== target ||
+      !words(context.problem) ||
+      (body.task !== undefined && body.task !== target) ||
+      !words(body.report)
+    )
+      return;
+    return body.retry === false || (body.retry === true && words(body.change)) ? "done" : undefined;
+  }
+  if (task.startsWith("@ask:")) return words(body.report) ? "done" : undefined;
+  if (task.startsWith("@")) return;
+  if (body.blocked === true) {
+    if (
+      "artifact" in body ||
+      !words(body.kind) ||
+      !blockedKinds.has(body.kind) ||
+      !words(body.report) ||
+      !words(body.tried) ||
+      !words(body.suggest)
+    )
+      return;
+    return "blocked";
+  }
+  return object(body.artifact) ? "done" : undefined;
 }
 
 export async function recoverAttempt(
   dir: string,
-  attempt: Pick<Attempt, "task" | "route">,
+  attempt: RecoveryAttempt,
   decode: (text: string) => unknown,
 ): Promise<{ result: Result; payload?: unknown } | undefined> {
   const marker = boundedText(join(dir, "exit-1"), 32)?.trim() ?? "";
@@ -55,11 +149,20 @@ export async function recoverAttempt(
   }
   const usage = seen.usage || seen.sessionUsage ? { ...seen.sessionUsage, ...seen.usage } : undefined;
   const details = { session: seen.session, usage };
-  if ((seen.finished || code === 0) && seen.text && !seen.error) {
-    const payload = decode(seen.text);
-    if (isReceipt(attempt.task, payload)) return { result: { outcome: "done", ...details }, payload };
-  }
-  if ((seen.finished && seen.error) || (code !== null && code !== 0))
+  if (code !== null && code !== 0)
     return { result: { outcome: "failed", ...details, error: seen.error ?? "CLI exited with code " + code } };
+  if ((seen.finished || code === 0) && seen.text && !seen.error) {
+    let payload: unknown;
+    try {
+      payload = decode(seen.text);
+    } catch {
+      return;
+    }
+    const kind = isReceipt(attempt, payload);
+    if (kind === "done") return { result: { outcome: "done", ...details }, payload };
+    if (kind === "blocked" && object(payload) && words(payload.report))
+      return { result: { outcome: "failed", ...details, error: payload.report.slice(0, 500) }, payload };
+  }
+  if (seen.finished && seen.error) return { result: { outcome: "failed", ...details, error: seen.error } };
   // Exit zero says that the process stopped, not which task result it produced. Preserve the reservation.
 }

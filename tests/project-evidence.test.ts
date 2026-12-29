@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { test } from "node:test";
@@ -186,6 +187,6 @@ test("the scheduler sends a paged index through the actual final-review job and 
     runner.close();
     project.close();
     // The Windows supervisor can briefly retain its cwd after publishing the exit marker.
-    rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 80 });
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
