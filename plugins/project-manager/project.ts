@@ -3,6 +3,15 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Result } from "../../protocol/validate.ts";
 import { checkedReviewEvidence, type ReviewEvidence } from "./review-evidence.ts";
+import {
+  classifyFailure,
+  clip,
+  compactPacket,
+  digestFile,
+  executorPacket,
+  reviewPacket,
+  type IncidentKind,
+} from "./handoff.ts";
 
 export type Route = {
   id: string;
@@ -93,12 +102,27 @@ export type Attempt = {
   reviewEvidence?: ReviewEvidence[];
   launch?: "unconfirmed" | "started" | "not-started";
 };
+export type Incident = {
+  id: number;
+  task: string;
+  run: number;
+  version: number;
+  route: string;
+  kind: IncidentKind;
+  error: string;
+  report?: string;
+  tried: string;
+  suggest: string;
+  status: "open" | "triaging" | "resolved" | "human";
+  at: string;
+};
 type State = {
   config: Config;
   inputs: Input[];
   tasks: Work[];
   attempts: Attempt[];
   approvals: Approval[];
+  incidents: Incident[];
   status: "planning" | "working" | "awaiting-acceptance" | "accepted" | "blocked";
   managerRetry?: Retry;
   questions?: { key: string; text: string; cancelled?: boolean }[];
@@ -110,6 +134,7 @@ type State = {
 
 const PLAN = "@plan";
 const FINAL = "@review";
+const TRIAGE = "@triage";
 const ACCEPT = "@accept";
 const ID = /^[a-z][a-z0-9-]{0,47}$/;
 const FILE = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
@@ -399,6 +424,8 @@ function revise(s: State, task: Work, patch: Revision) {
     delete item.retry;
     for (const approval of s.approvals.filter((a) => a.task === item.id && !a.decision))
       approval.decision = "superseded";
+    for (const incident of s.incidents.filter((entry) => entry.task === item.id && entry.status !== "resolved"))
+      incident.status = "resolved";
   }
   for (const a of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision)) a.decision = "superseded";
   delete s.delivery;
@@ -406,6 +433,76 @@ function revise(s: State, task: Work, patch: Revision) {
   delete s.confirmed;
   delete s.review;
   s.status = s.status === "planning" ? "planning" : "working";
+}
+
+function hydrate(state: State): State {
+  state.incidents ??= [];
+  return state;
+}
+
+function usedCalls(s: State, task: Work) {
+  return s.attempts.filter((a) => a.task === task.id && a.version === task.version && a.launch !== "not-started")
+    .length;
+}
+
+function diagnose(s: State) {
+  const tasks = s.tasks.map((task) => {
+    const running = s.attempts.some((a) => a.task === task.id && a.status !== "done");
+    const dependencies = task.dependencies.filter((id) => !s.tasks.find((item) => item.id === id)?.accepted);
+    const failedDependencies = dependencies.filter((id) => s.tasks.find((item) => item.id === id)?.problem);
+    const incident = s.incidents.find(
+      (item) => item.task === task.id && (item.status === "open" || item.status === "triaging"),
+    );
+    let reason = "queued";
+    if (task.cancelled) reason = "cancelled";
+    else if (task.accepted) reason = "passed";
+    else if (running) reason = "running";
+    else if (hold(s, task.id)) reason = "approval";
+    else if (task.paused) reason = "paused";
+    else if (incident) reason = "triage";
+    else if (task.problem) reason = "failed";
+    else if (dependencies.length) reason = "dependency";
+    else if (!task.route) reason = "planning";
+    return { task: task.id, reason, dependencies, failedDependencies };
+  });
+  const ready = tasks.filter((item) => item.reason === "queued").map((item) => item.task);
+  const unfinished = tasks.filter((item) => item.reason !== "passed" && item.reason !== "cancelled");
+  const active = s.attempts.some((a) => a.status !== "done");
+  return {
+    ready,
+    tasks,
+    stalled:
+      !active &&
+      unfinished.length > 0 &&
+      ready.length === 0 &&
+      s.status !== "accepted" &&
+      s.status !== "awaiting-acceptance" &&
+      s.status !== "planning",
+    incidents: s.incidents.filter((item) => item.status !== "resolved"),
+  };
+}
+
+function planSummary(s: State) {
+  const plan = s.attempts.findLast((a) => a.task === PLAN && a.status === "done");
+  return {
+    report: plan?.report,
+    assignments: s.tasks.map((task) => ({ id: task.id, route: task.route, reason: task.reason })),
+  };
+}
+
+function upstreamSummary(s: State, task: Work) {
+  const latest = s.attempts.findLast((a) => a.task === task.id && a.report);
+  return {
+    id: task.id,
+    version: task.version,
+    route: task.route,
+    reason: task.reason,
+    accepted: !!task.accepted,
+    report: latest?.report,
+    files: task.outputs.map((output) =>
+      digestFile(output.name, task.accepted?.[output.name], task.accepted?.[output.name] ? "passed" : "missing"),
+    ),
+  };
 }
 
 function evaluate(s: State) {
@@ -490,6 +587,7 @@ export class Project {
       status: config.direct ? "working" : "planning",
       attempts: [],
       approvals: [],
+      incidents: [],
       tasks: config.tasks.map((task) => ({
         ...task,
         priority: 0,
@@ -510,13 +608,13 @@ export class Project {
     return String(row.state);
   }
   private read(): State {
-    return JSON.parse(this.stored());
+    return hydrate(JSON.parse(this.stored()));
   }
   private change<T>(step: (s: State) => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const before = this.stored();
-      const state: State = JSON.parse(before);
+      const state: State = hydrate(JSON.parse(before));
       const result = step(state);
       const after = JSON.stringify(state);
       if (before !== after) this.db.prepare("UPDATE project SET state=? WHERE id=1").run(after);
@@ -529,7 +627,7 @@ export class Project {
   }
   state() {
     const s = this.read();
-    return { ...s, budget: tally(s) };
+    return { ...s, budget: tally(s), dispatch: diagnose(s) };
   }
   addTask(source: Source, task: Task, routeId: string) {
     this.change((s) => {
@@ -656,6 +754,7 @@ export class Project {
         s.status = "blocked";
         return;
       }
+      if (decision === "revise" && approval.kind === "quality") this.resumeAfterRevise(s, approval, task);
       if (decision !== "pause") evaluate(s);
     });
   }
@@ -689,6 +788,7 @@ export class Project {
         route(s, value.route);
         requireThat(value.route !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
         requireThat(!task.allowedRoutes || task.allowedRoutes.includes(value.route), "这条路线不在任务单允许范围内");
+        requireThat(usedCalls(s, task) < (task.maxCalls ?? 2), "本版本已达到任务调用上限");
         requireThat(
           !s.attempts.some(
             (a) =>
@@ -701,10 +801,7 @@ export class Project {
         );
         const approval = s.approvals.find((a) => a.task === id && a.kind === "quality" && !a.decision);
         if (approval) approval.decision = "retry";
-        task.retry = { reason: task.problem, change: value.change };
-        task.route = value.route;
-        task.reason = value.change;
-        delete task.problem;
+        this.releaseTask(s, task, value.route, task.problem, value.change);
       } else {
         task.paused = action === "pause";
       }
@@ -895,10 +992,50 @@ export class Project {
       if (!id) {
         if (
           s.attempts.some(
-            (a) => (a.task === PLAN || a.task === FINAL || a.task.startsWith("@ask:")) && a.status !== "done",
+            (a) =>
+              (a.task === PLAN || a.task === FINAL || a.task === TRIAGE || a.task.startsWith("@ask:")) &&
+              a.status !== "done",
           )
         )
           return;
+        const pending = s.incidents.filter((item) => item.status === "open");
+        if (!s.config.direct && s.status === "working" && pending.length && !hold(s, TRIAGE)) {
+          const manager = route(s, s.config.manager);
+          if (!this.reserve(s, manager, TRIAGE)) return;
+          for (const incident of pending) incident.status = "triaging";
+          const attempt: Attempt = {
+            run: s.attempts.length + 1,
+            task: TRIAGE,
+            version: 1,
+            route: manager,
+            reason: "执行器失败或阻塞，交回经理决策",
+            outputs: [],
+            status: "reserved",
+            at: new Date().toISOString(),
+            dependencyVersions: {},
+            goal: s.config.goal,
+            input: JSON.stringify(
+              compactPacket({
+                incidents: pending,
+                tasks: s.tasks.map((item) => ({
+                  id: item.id,
+                  version: item.version,
+                  route: item.route,
+                  allowedRoutes:
+                    item.allowedRoutes ??
+                    s.config.routes.filter((entry) => entry.id !== s.config.reviewRoute).map((entry) => entry.id),
+                  problem: item.problem,
+                  accepted: !!item.accepted,
+                })),
+                routes: s.config.routes.map(({ id, app, model, pool }) => ({ id, app, model, pool })),
+                pools: tally(s),
+                acceptance: s.config.acceptance,
+              }),
+            ),
+          };
+          s.attempts.push(attempt);
+          return attempt;
+        }
         const question = s.questions?.find(
           (item) => !item.cancelled && !hold(s, item.key) && !s.attempts.some((a) => a.task === item.key),
         );
@@ -951,14 +1088,27 @@ export class Project {
         dependencyVersions: Object.fromEntries(deps.map((d) => [d.id, d.version])),
         goal: task?.goal ?? s.config.goal,
         input: task
-          ? JSON.stringify({
-              input: task.input,
-              dependencies: Object.fromEntries(deps.map((d) => [d.id, d.accepted])),
-              reuse: task.reuse,
-              previous: s.attempts.findLast((a) => a.task === id && a.artifact)?.artifact,
-            })
+          ? JSON.stringify(
+              executorPacket({
+                preserveFull: selected.use !== "command",
+                taskInput: task.input,
+                dependencies: Object.fromEntries(deps.map((d) => [d.id, d.accepted])),
+                reuse: task.reuse,
+                previous: s.attempts.findLast((a) => a.task === id && a.artifact)?.artifact,
+                upstream: deps.map((d) => upstreamSummary(s, d)),
+                plan: planSummary(s),
+              }),
+            )
           : id === FINAL
-            ? JSON.stringify(Object.assign({}, ...deps.map((d) => d.accepted)))
+            ? JSON.stringify(
+                reviewPacket({
+                  preserveFull: selected.use !== "command",
+                  artifacts: Object.assign({}, ...deps.map((d) => d.accepted)) as Record<string, string>,
+                  tasks: s.tasks.map((item) => upstreamSummary(s, item)),
+                  plan: planSummary(s),
+                  incidents: s.incidents.filter((item) => item.status !== "resolved"),
+                }),
+              )
             : s.config.inputs,
         ...((task?.retry ?? (!task && s.managerRetry)) && { retry: task?.retry ?? s.managerRetry }),
       };
@@ -968,12 +1118,33 @@ export class Project {
     });
   }
   private canTry(s: State, task: Work) {
-    const used = s.attempts.filter(
-      (a) => a.task === task.id && a.version === task.version && a.launch !== "not-started",
-    ).length;
-    if (used < (task.maxCalls ?? 2)) return true;
-    this.failure(s, task.id, "本版本已达到任务调用上限");
+    if (usedCalls(s, task) < (task.maxCalls ?? 2)) return true;
+    this.failure(s, task.id, "本版本已达到任务调用上限", undefined, undefined, true);
     return false;
+  }
+  private releaseTask(s: State, task: Work, routeId: string, reason: string, change: string) {
+    task.retry = { reason, change };
+    task.route = routeId;
+    task.reason = change;
+    delete task.problem;
+    for (const incident of s.incidents.filter((item) => item.task === task.id && item.status !== "resolved"))
+      incident.status = "resolved";
+  }
+  private resumeAfterRevise(s: State, approval: Approval, task?: Work) {
+    if (approval.task === PLAN) {
+      s.managerRetry = { reason: clip(approval.evidence), change: "负责人要求重新规划" };
+      s.status = "planning";
+      return;
+    }
+    if (approval.task === FINAL) {
+      s.managerRetry = { reason: clip(approval.evidence), change: "负责人要求重新复核" };
+      delete s.review;
+      s.status = "working";
+      return;
+    }
+    if (!task?.problem) return;
+    if (usedCalls(s, task) >= (task.maxCalls ?? 2)) return;
+    this.releaseTask(s, task, task.route ?? s.config.manager, task.problem, `审批 ${approval.id} 要求调整后重试`);
   }
   started(run: number, session: string) {
     this.change((s) => {
@@ -1004,21 +1175,92 @@ export class Project {
       for (const a of s.attempts) if (a.status === "reserved" && !held.includes(a.run)) a.status = "unknown";
     });
   }
-  private failure(s: State, id: string, reason: string) {
+  private recordIncident(s: State, attempt: Attempt, payload: unknown, reason: string) {
+    const classified = classifyFailure({
+      error: attempt.result?.error ?? reason,
+      report: attempt.report,
+      payload,
+      outcome: attempt.result?.outcome,
+    });
+    s.incidents.push({
+      id: s.incidents.length + 1,
+      task: attempt.task,
+      run: attempt.run,
+      version: attempt.version,
+      route: attempt.route.id,
+      kind: classified.kind,
+      error: classified.error,
+      report: attempt.report ? clip(attempt.report) : undefined,
+      tried: classified.tried,
+      suggest: classified.suggest,
+      status: "open",
+      at: new Date().toISOString(),
+    });
+    return classified;
+  }
+  private failure(s: State, id: string, reason: string, attempt?: Attempt, payload?: unknown, forceHuman = false) {
     const task = s.tasks.find((t) => t.id === id);
-    if (task) task.problem = reason;
+    const classified = attempt ? this.recordIncident(s, attempt, payload, reason) : undefined;
+    const detail = attempt?.report || classified?.error || reason;
+    if (task) task.problem = detail;
     else s.status = "blocked";
+    const exhausted = !!task && usedCalls(s, task) >= (task.maxCalls ?? 2);
+    const managerCanTriage = !!task && !s.config.direct && !exhausted && id !== TRIAGE && !forceHuman;
+    if (managerCanTriage) return;
+    if (classified && task) {
+      const incident = s.incidents.findLast((item) => item.task === id);
+      if (incident) incident.status = "human";
+    }
     approve(s, {
       kind: "quality",
       task: id,
       question: `${id} 未通过，如何调整？`,
-      evidence: reason,
+      evidence: {
+        reason: detail,
+        incident: classified,
+      },
       options: [
         { id: "revise", quality: "根据证据调整要求或重试方案", calls: 1 },
         { id: "pause", quality: "保留现有证据并暂停", calls: 0 },
       ],
       recommendation: "revise",
     });
+  }
+  private applyTriage(s: State, attempt: Attempt, body: Record<string, unknown>, result: Result) {
+    const pending = s.incidents.filter((item) => item.status === "triaging");
+    const task = s.tasks.find((item) => item.id === body.task);
+    const action = body.action;
+    const routeId = words(body.route) ? body.route : task?.route;
+    const change = words(body.change) ? body.change : words(body.report) ? body.report : "";
+    const allowed =
+      task &&
+      routeId &&
+      routeId !== s.config.reviewRoute &&
+      s.config.routes.some((item) => item.id === routeId) &&
+      (!task.allowedRoutes || task.allowedRoutes.includes(routeId));
+    if (
+      result.outcome === "done" &&
+      (action === "retry" || action === "reroute") &&
+      task?.problem &&
+      allowed &&
+      words(change) &&
+      usedCalls(s, task) < (task.maxCalls ?? 2)
+    ) {
+      this.releaseTask(s, task, routeId, task.problem, change.slice(0, 500));
+      for (const incident of pending) if (incident.task === task.id) incident.status = "resolved";
+      for (const incident of pending) if (incident.status === "triaging") incident.status = "open";
+      return;
+    }
+    for (const incident of pending) incident.status = "human";
+    const target = task?.id ?? pending[0]?.task ?? TRIAGE;
+    this.failure(
+      s,
+      target,
+      clip(body.report) || result.error || "经理没有给出可执行的故障处理决定",
+      undefined,
+      undefined,
+      true,
+    );
   }
   receive(
     run: number,
@@ -1102,7 +1344,13 @@ export class Project {
           ) ||
           !unique(proposed.map((t) => t.id))
         ) {
-          return this.failure(s, a.task, result.error ?? "经理没有给出符合任务和路线清单的派单方案");
+          return this.failure(
+            s,
+            a.task,
+            result.error ?? a.report ?? "经理没有给出符合任务和路线清单的派单方案",
+            a,
+            payload,
+          );
         }
         for (const item of proposed) {
           const task = s.tasks.find((w) => w.id === item.id)!;
@@ -1122,12 +1370,20 @@ export class Project {
           (!strict || (a.route.id === s.config.reviewRoute && proof !== undefined));
         if (s.review && proof) a.reviewEvidence = proof;
         if (!s.review && strict && body.pass === true && !proof) {
-          return this.failure(s, a.task, "Independent review lacks matching evidence for every current artifact");
+          return this.failure(
+            s,
+            a.task,
+            "Independent review lacks matching evidence for every current artifact",
+            a,
+            payload,
+          );
         }
-        if (!s.review) this.failure(s, a.task, a.report ?? result.error ?? "经理复核没有给出通过证据");
+        if (!s.review) this.failure(s, a.task, a.report ?? result.error ?? "经理复核没有给出通过证据", a, payload);
+      } else if (a.task === TRIAGE) {
+        this.applyTriage(s, a, body, result);
       } else {
-        const task = s.tasks.find((item) => item.id === a.task)!;
-        if (task.cancelled) return;
+        const task = s.tasks.find((item) => item.id === a.task);
+        if (!task || task.cancelled) return;
         if (object(body.artifact)) {
           const artifact = body.artifact;
           a.artifact = Object.fromEntries(
@@ -1158,8 +1414,18 @@ export class Project {
           task.reuse = { ...latest, ...task.reuse };
         }
         if (task.version === a.version) {
-          if (sameDependencies && a.outputs.every((o) => Object.hasOwn(valid, o.name))) task.accepted = task.reuse;
-          else this.failure(s, task.id, result.error ?? "交付物没有通过本版内容检查");
+          if (sameDependencies && a.outputs.every((o) => Object.hasOwn(valid, o.name))) {
+            task.accepted = task.reuse;
+            for (const incident of s.incidents.filter((item) => item.task === task.id && item.status !== "resolved"))
+              incident.status = "resolved";
+          } else
+            this.failure(
+              s,
+              task.id,
+              result.error ?? a.report ?? (body.blocked === true ? "执行器报告阻塞" : "交付物没有通过本版内容检查"),
+              a,
+              payload,
+            );
         }
       }
       evaluate(s);
