@@ -12,14 +12,69 @@ export const DELIVERY_REF = 500;
 export type Later = { key: string; at?: string; about?: string; cancel?: boolean };
 export type Ask = { title: string; text: string; options: string[]; recommend?: number; about?: string; key?: string };
 export type Notice = { title: string; text: string; key?: string; fyi?: boolean };
-export type Usage = { input?: number; output?: number; cached?: number; cost?: number };
+export const USAGE_FIELDS = ["input", "output", "cached", "cost"] as const;
+export type UsageField = (typeof USAGE_FIELDS)[number];
+/** Fields in partial retain their reported lower bound without claiming it is the whole measurement. */
+export type Usage = Partial<Record<UsageField, number>> & { partial?: UsageField[] };
 
-/** Missing figures stay missing: zero is a price or token count that was actually reported. */
+export function usageReported(usage: Usage | undefined, field: UsageField): number | undefined {
+  const number = usage?.[field];
+  return typeof number === "number" && Number.isFinite(number) && number >= 0 ? number : undefined;
+}
+
+export function usageMeasured(usage: Usage | undefined, field: UsageField): boolean {
+  return (
+    usageReported(usage, field) !== undefined &&
+    !usage?.partial?.includes(field) &&
+    (field !== "input" || (usageReported(usage, "cached") ?? 0) <= usageReported(usage, "input")!)
+  );
+}
+
+/** Cached tokens are a subset of input, not a separate charge. Incomplete reports never release a reservation
+ * merely because a partial field (or a real zero for another field) was reported. */
+export function chargedTokens(usage: Usage | undefined, reserve: number): number {
+  const input = Math.max(usageReported(usage, "input") ?? 0, usageReported(usage, "cached") ?? 0);
+  const lowerBound = input + (usageReported(usage, "output") ?? 0);
+  return usageMeasured(usage, "input") && usageMeasured(usage, "output") ? lowerBound : Math.max(reserve, lowerBound);
+}
+
+function markPartial(result: Usage, field: UsageField) {
+  (result.partial ??= []).push(field);
+}
+
+/** Independent launches (or steps) add. If either measurement is missing, the remaining known amount is a
+ * lower bound for the combined period, not the complete total. Use an empty object for a known unreported step. */
 export function addUsage(total: Usage | undefined, more: Usage | undefined): Usage | undefined {
   if (!more) return total;
-  const result = { ...total };
-  for (const field of Object.keys(more) as (keyof Usage)[])
-    if (more[field] !== undefined) result[field] = (result[field] ?? 0) + more[field];
+  if (!total) return more;
+  const result: Usage = {};
+  for (const field of USAGE_FIELDS) {
+    const before = usageReported(total, field);
+    const additional = usageReported(more, field);
+    if (before === undefined && additional === undefined) continue;
+    result[field] = (before ?? 0) + (additional ?? 0);
+    if (!usageMeasured(total, field) || !usageMeasured(more, field)) markPartial(result, field);
+  }
+  return result;
+}
+
+/** Combine complementary readings of the same launch (per-turn tokens + session-derived price, for example).
+ * Prefer the launch-specific complete value; never count two readings of the same quantity twice. */
+export function mergeUsage(instant: Usage | undefined, delta: Usage | undefined): Usage | undefined {
+  if (!instant) return delta;
+  if (!delta) return instant;
+  const result: Usage = {};
+  for (const field of USAGE_FIELDS) {
+    const primary = usageReported(instant, field);
+    const secondary = usageReported(delta, field);
+    if (primary === undefined && secondary === undefined) continue;
+    if (usageMeasured(instant, field)) result[field] = primary;
+    else if (usageMeasured(delta, field)) result[field] = secondary;
+    else {
+      result[field] = Math.max(primary ?? 0, secondary ?? 0);
+      markPartial(result, field);
+    }
+  }
   return result;
 }
 export type Result = {
@@ -150,7 +205,17 @@ const validLater = (later: Item) =>
 const validUsage = (usage: unknown) =>
   usage === undefined ||
   (isItem(usage) &&
-    Object.values(usage as Item).every((count) => typeof count === "number" && Number.isFinite(count) && count >= 0));
+    Object.entries(usage as Item).every(([field, value]) =>
+      field === "partial"
+        ? Array.isArray(value) &&
+          value.length > 0 &&
+          new Set(value).size === value.length &&
+          value.every((item) => USAGE_FIELDS.includes(item) && typeof (usage as Item)[item] === "number")
+        : USAGE_FIELDS.includes(field as UsageField) &&
+          typeof value === "number" &&
+          Number.isFinite(value) &&
+          value >= 0,
+    ));
 
 export function parseResult(input: unknown): Result {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
