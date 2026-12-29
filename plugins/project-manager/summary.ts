@@ -2,15 +2,17 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Project } from "./project.ts";
 import { worktreeHandoffs } from "./project-workspace.ts";
-import { nextProjectActions } from "./attention.ts";
+import { isIdeaApproval, nextProjectActions, pendingIdeaGate, projectIdeaProgress } from "./attention.ts";
 
 type State = ReturnType<Project["state"]>;
 export function summarize(state: State, root: string) {
-  const approvals = state.approvals.filter((item) => !item.decision);
+  const ideas = projectIdeaProgress(state);
+  const ideaGate = pendingIdeaGate(ideas);
+  const approvals = state.approvals.filter((item) => !item.decision && !isIdeaApproval(item));
   const stages = [
     ...state.tasks.map((task) => ({ task: task.id, version: task.version, detail: task })),
     ...state.attempts
-      .filter((a) => a.task.startsWith("@") && !a.task.startsWith("@ask:"))
+      .filter((a) => a.task.startsWith("@") && !a.task.startsWith("@ask:") && !a.task.startsWith("@idea:"))
       .filter((a, i, all) => all.findLastIndex((item) => item.task === a.task) === i)
       .map((a) => ({ task: a.task, version: a.version, detail: undefined })),
   ];
@@ -18,6 +20,7 @@ export function summarize(state: State, root: string) {
     const latest = state.attempts.findLast((a) => a.task === task);
     const same = latest?.version === version;
     const open = approvals.filter((item) => item.task === task);
+    const ideaHolds = ideas.filter((item) => item.holds.includes(task)).map((item) => item.key);
     const dependencies = detail?.dependencies.filter((id) => !state.tasks.find((d) => d.id === id)?.accepted);
     const failedDependencies = dependencies?.filter((id) => state.tasks.find((d) => d.id === id)?.problem);
     const incident = state.incidents?.find(
@@ -40,35 +43,39 @@ export function summarize(state: State, root: string) {
             ? receipt.launchedAt
               ? "model"
               : "starting"
-            : open.some((a) => a.kind === "budget")
-              ? "budget"
-              : why?.includes("分钟") && why.includes("超过") && same
-                ? "timeout"
-                : open.length
-                  ? "approval"
-                  : detail?.paused
-                    ? "paused"
-                    : incident
-                      ? "triage"
-                      : dependencies?.length
-                        ? "dependency"
-                        : detail?.accepted || (!detail && latest?.result?.outcome === "done" && !open.length)
-                          ? "passed"
-                          : detail?.problem
-                            ? "failed"
-                            : !detail?.route
-                              ? "planning"
-                              : "queued";
+            : ideaHolds.length
+              ? "idea-decision"
+              : open.some((a) => a.kind === "budget")
+                ? "budget"
+                : why?.includes("分钟") && why.includes("超过") && same
+                  ? "timeout"
+                  : open.length
+                    ? "approval"
+                    : detail?.paused
+                      ? "paused"
+                      : incident
+                        ? "triage"
+                        : dependencies?.length
+                          ? "dependency"
+                          : detail?.accepted || (!detail && latest?.result?.outcome === "done" && !open.length)
+                            ? "passed"
+                            : detail?.problem
+                              ? "failed"
+                              : !detail?.route
+                                ? "planning"
+                                : "queued";
     return {
       task,
       version,
       reason,
       approvalIds: open.map((a) => a.id),
+      ideaHolds,
       dependencies,
       attempt: latest?.run,
       session: latest?.result?.session,
       lastProgressAt: latest?.finished ?? latest?.at,
       detail:
+        (reason === "idea-decision" ? `等待意图方案确认：${ideaHolds.join("、")}` : undefined) ??
         receipt.receiptError ??
         (same || latest?.status !== "done" ? why : undefined) ??
         detail?.problem ??
@@ -92,6 +99,8 @@ export function summarize(state: State, root: string) {
     approvals,
     budget: state.budget,
     nextActions: nextProjectActions(state),
+    ideas,
+    ...(ideaGate && { ideaGate }),
     ...(state.codeReviewGate && { codeReviewGate: state.codeReviewGate }),
     dispatch: state.dispatch,
     incidents: state.incidents?.filter((item) => item.status !== "resolved") ?? [],
@@ -115,6 +124,7 @@ const labels: Record<string, string> = {
   planning: "等待经理规划",
   queued: "待派单",
   triage: "等待经理处理故障",
+  "idea-decision": "等待相关意图方案确认",
 };
 const projectLabels: Record<string, string> = {
   planning: "规划中",
@@ -138,6 +148,7 @@ function taskDisplayName(task: string) {
   if (task === "@review") return "经理最终复核";
   if (task === "@triage") return "经理故障决策";
   if (task === "@accept") return "最终人工验收";
+  if (task.startsWith("@idea:")) return task;
   if (task.startsWith("@ask:gmail:")) return "邮件提问回复";
   if (task.startsWith("@ask:")) return "经理答复";
   return task;
@@ -215,6 +226,58 @@ export function progressText(view: ReturnType<typeof summarize>) {
 
   const lines: string[] = [`【进度概括】${summaryParts.join("，")}。（项目经理：${view.manager}）`];
   for (const action of view.nextActions) lines.push("", `【${action.title}】`, action.detail, action.command);
+  if (view.ideaGate) {
+    lines.push(
+      "",
+      `【动态意图】${view.ideaGate.pending.length} 项尚未结束；最终复核或人工验收暂不开放，未受影响的任务继续推进。`,
+      view.ideaGate.heldTasks.length
+        ? `等待相关方案确认的任务：${view.ideaGate.heldTasks.join("、")}。`
+        : "当前没有因待确认方案暂停的新任务。",
+    );
+  }
+  if (view.ideas.length) {
+    const ideaLabels: Record<string, string> = {
+      queued: "已登记，等待经理",
+      reviewing: "经理分析尚未完成",
+      "awaiting-decision": "等待你确认方案",
+      applied: "已采纳",
+      dismissed: "已关闭，保留原任务要求",
+      noted: "已记录，原任务要求不变",
+      stale: "已过期",
+      failed: "分析未完成",
+    };
+    const active = new Set(["queued", "reviewing", "awaiting-decision"]);
+    const ordered = [...view.ideas]
+      .reverse()
+      .sort((a, b) => Number(active.has(b.status)) - Number(active.has(a.status)));
+    const visible = ordered.slice(0, 12);
+    lines.push("", "【意图与建议检查点】");
+    for (const idea of visible) {
+      const location = idea.targetTask ? `，目标 ${idea.targetTask} v${idea.baseVersion ?? "?"}` : "";
+      const attempt = idea.targetRun ? `（原轮 #${idea.targetRun}）` : "";
+      const checkpoint =
+        idea.availability === "eligible-active-read"
+          ? `当前轮 #${idea.eligibleRun} 具备受限主动读取资格；不保证模型已读取或接受，不会抢占原轮。`
+          : idea.availability === "safe-checkpoint"
+            ? "按安全检查点记录，不保证即时送达。"
+            : idea.availability === "stale-checkpoint"
+              ? "旧检查点不可继续使用。"
+              : idea.availability === "closed-checkpoint"
+                ? "该建议已结束，不再提供主动读取。"
+                : "";
+      const automatic = idea.automatic
+        ? ` 已按 owner 预授权新增 ${idea.automatic.task}（${idea.automatic.calls} 次调用上限）。`
+        : "";
+      lines.push(
+        `- ${idea.key}：${ideaLabels[idea.status] ?? idea.status}${location}${attempt}。${checkpoint}${automatic}`,
+      );
+    }
+    const decisionCount = view.ideas.filter((item) => item.options.length).length;
+    const shownDecisions = view.nextActions.filter((action) => action.kind === "owner-idea-decision").length;
+    if (decisionCount > shownDecisions)
+      lines.push(`另有 ${decisionCount - shownDecisions} 项待决定口令未显示，请在本机查看完整项目状态。`);
+    if (view.ideas.length > visible.length) lines.push(`另有 ${view.ideas.length - visible.length} 条记录未显示。`);
+  }
 
   if (view.approvals.length >= 3) {
     lines.push(
