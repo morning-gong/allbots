@@ -460,3 +460,25 @@ test("even an authorized automatic addition requires budget for existing commitm
     { dynamicIntent: autoPolicy, pools: { m: 12, e: 8 } },
   );
 });
+
+test("a suggestion bound to an active attempt is not leaked into a different retry of that task version", () => {
+  withProject(({ project: p }) => {
+    const a = claim(p, "a");
+    const marker = "ONLY-THE-ORIGINAL-ATTEMPT-SUGGESTION";
+    const key = submit(p, suggestion("one-attempt", "a", marker));
+    assert.equal(idea(p, key).targetRun, a.run);
+    assert.equal(p.suggestions(routeContext(a))[0].text, marker);
+    advise(p, key, none);
+    p.receive(a.run, { outcome: "failed", error: "fixture failure" }, { report: "fixture failure" }, "started");
+    p.control(owner("retry-original"), "a", "retry", { route: "exec", change: "Use alternative wording" });
+    const retry = claim(p, "a");
+    assert.equal(retry.version, a.version);
+    assert.notEqual(retry.run, a.run);
+    assert.deepEqual(p.suggestions(routeContext(retry)), []);
+    assert.equal(
+      retry.input.includes(marker),
+      false,
+      "The initial executor packet must use the same attempt scope as the live query",
+    );
+  });
+});
