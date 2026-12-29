@@ -30,7 +30,7 @@ test("accept only a completed reply that proves the requested model and source",
   assert.equal(run("glm-5.1", "third-party").text, undefined);
 });
 
-import { mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout } from "node:timers/promises";
@@ -69,13 +69,26 @@ test("eight configured WorkBuddy models take independent tasks before any is rel
   );
   const project = new Project(root);
   const runner = scheduler(project, root);
+  let verified = false;
+  const evidence = () =>
+    project.state().attempts.map((a) => {
+      const file = join(root, "runs", a.run + "-1", "stderr-1.log");
+      return {
+        task: a.task,
+        status: a.status,
+        outcome: a.result?.outcome,
+        stderr: existsSync(file) ? readFileSync(file, "utf8").trim().slice(0, 240) : "",
+      };
+    });
   const until = async (ok: () => boolean) => {
     const deadline = Date.now() + (process.platform === "win32" ? 60000 : 20000);
     while (!ok() && Date.now() < deadline) {
       await runner.tick();
+      if (project.state().attempts.some((a) => a.status === "done" && a.result?.outcome === "failed"))
+        assert.fail("An offline fixture failed before the barrier: " + JSON.stringify(evidence()));
       await setTimeout(50);
     }
-    assert.ok(ok());
+    assert.ok(ok(), "Offline barrier was not reached: " + JSON.stringify(evidence()));
   };
   try {
     project.create(
@@ -107,14 +120,20 @@ test("eight configured WorkBuddy models take independent tasks before any is rel
       { entry: "owner", actor: "owner", id: "start" },
     );
     await until(() => ids.every((id) => existsSync(join(root, id + ".started"))));
+    assert.deepEqual(
+      ids.map((id) => readFileSync(join(root, id + ".started"), "utf8")),
+      ids,
+    );
     assert.equal(runner.queue().active, 8);
     writeFileSync(release, "go");
     await until(() => project.state().status === "accepted");
     assert.equal(project.state().budget.tencent.spent, 9);
+    verified = true;
   } finally {
     if (!existsSync(release)) writeFileSync(release, "unblock fixture");
     runner.close();
     project.close();
+    if (verified) rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 });
 
