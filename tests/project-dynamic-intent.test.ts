@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import {
   captureIdeaBasis,
+  codingAdditionAvailable,
+  ideaPriority,
+  supportsCodingRoute,
   dynamicIdeaLimit,
   ideaBasisCurrent,
   validateDynamicIntentPolicy,
@@ -287,4 +292,68 @@ test("conflict alternatives can name overlapping or reported cross-task scopes; 
     assert.throws(() => proposal(bad, g));
   assert.throws(() => proposal({ action: "none", report: "no change", patch: rev("a") }, g));
   assert.equal(proposal({ action: "none", report: "No action" }, g).autoAddEligible, false);
+});
+
+test("coding eligibility is a pure view of pinned owner authority, not a grant or a repository probe", () => {
+  const g = graph();
+  assert.equal(codingAdditionAvailable(g.config), false);
+  g.config.workspace = { repository: resolve(tmpdir(), "fixture-not-a-real-repo"), base: "1".repeat(40), tasks: ["a"] };
+  g.config.sourceReview = true;
+  assert.equal(codingAdditionAvailable(g.config), true);
+  const coding = proposal({ ...add, coding: true }, g, request, { autoTasks: 0, autoCalls: 0 });
+  assert.equal(coding.advice.action, "add");
+  assert.ok(coding.advice.action === "add" && coding.advice.coding === true);
+  assert.equal(coding.autoAddEligible, false);
+  assert.equal(g.config.workspace.tasks.length, 1);
+  assert.deepEqual(coding.affected, ["new"]);
+  const text = proposal(add, g, request, { autoTasks: 0, autoCalls: 0 });
+  assert.equal(text.autoAddEligible, true);
+  assert.notEqual(text.sha256, coding.sha256);
+  for (const use of ["codex", "claude", "antigravity"]) assert.equal(supportsCodingRoute(use), true);
+  for (const use of ["command", "workbuddy", "unknown"]) assert.equal(supportsCodingRoute(use), false);
+  for (const invalid of [
+    { ...g.config, sourceReview: undefined },
+    { ...g.config, finalReview: false },
+    { ...g.config, humanAcceptance: false },
+    { ...g.config, reviewRoute: g.config.manager },
+    { ...g.config, reviewRoute: "missing" },
+    { ...g.config, workspace: { ...g.config.workspace, repository: "relative" } },
+    { ...g.config, workspace: { ...g.config.workspace, base: "HEAD" } },
+    { ...g.config, workspace: { ...g.config.workspace, tasks: [] } },
+    { ...g.config, workspace: { ...g.config.workspace, tasks: ["a", "a"] } },
+    { ...g.config, routes: g.config.routes.map((r) => (r.id === "qa" ? { ...r, use: "command" } : r)) },
+  ])
+    assert.equal(codingAdditionAvailable(invalid), false);
+  for (const bad of [
+    { ...add, coding: false },
+    { ...add, coding: "true" },
+    { ...add, coding: true, workspace: g.config.workspace },
+    { ...add, coding: true, newTask: { ...task("new"), allowedRoutes: ["edit", "local"] } },
+    { ...add, coding: true, route: "local", newTask: { ...task("new"), allowedRoutes: ["local"] } },
+    { ...add, coding: true, newTask: { ...task("new"), allowedRoutes: ["edit", "qa"] } },
+  ])
+    assert.throws(() => proposal(bad, g));
+  const captured = captureIdeaBasis(g);
+  g.config.workspace = { ...g.config.workspace, base: "2".repeat(40) };
+  assert.throws(() => validateManagerIdeaAdvice({ ...add, coding: true }, request, captured, g));
+});
+
+test("owner priority defaults to normal without rewriting legacy request identity", () => {
+  const g = graph();
+  const old = validateUserIdea(request, g);
+  const regular = validateUserIdea({ ...request, priority: 0 }, g);
+  const urgent = validateUserIdea({ ...request, priority: 10 }, g);
+  assert.equal(ideaPriority(old), 0);
+  assert.equal(ideaPriority(regular), 0);
+  assert.equal(ideaPriority(urgent), 10);
+  assert.equal(Object.hasOwn(old, "priority"), false);
+  assert.deepEqual(old, request);
+  assert.equal(regular.priority, 0);
+  assert.equal(urgent.priority, 10);
+  const noChange = { action: "none", report: "Owner reference" };
+  const digests = [old, regular, urgent].map((req) => proposal(noChange, g, req).sha256);
+  assert.equal(new Set(digests).size, 3);
+  for (const priority of [-1, 11, 0.5, "9", null, NaN, Infinity])
+    assert.throws(() => validateUserIdea({ ...request, priority }, g));
+  assert.throws(() => proposal({ ...noChange, priority: 10 }, g));
 });
