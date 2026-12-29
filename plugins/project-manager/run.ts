@@ -13,6 +13,7 @@ import { IN_THE_APP } from "../codex/agent.ts";
 import { catalog, explicitModel } from "../workbuddy/agent.ts";
 import { Project, type Attempt, type Config, type Route } from "./project.ts";
 import { stageContext } from "./context.ts";
+import { codingInstructions, editingWorkspace } from "./project-workspace.ts";
 
 export function resolveRoutes(config: Config) {
   const localCodex = join(import.meta.dirname, "../../local-codex/codex.cmd");
@@ -104,6 +105,7 @@ export async function capability(route: Route) {
 
 function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
   const { route, task, version } = attempt;
+  const workspace = editingWorkspace(config, task, route);
   const request = task.startsWith("@ask:")
     ? [
         '作为项目经理，用简洁大白话直接回答负责人的问题，不要输出乱码、原始日志、代码片段或内部任务代号。此轮仅答复，项目改动和审批由单独指令处理。只返回 JSON {"report":"简明大白话答复"}。',
@@ -142,8 +144,12 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
               }),
             ]
           : [
-              '根据任务单交付 UTF-8 文本。不调用工具。只返回 JSON {"artifact":{"文件名":"完整内容"},"report":"验证结果或阻塞点"}。',
-              "只产出下列 outputs 列出的文件。以本版目标和验收条件为准，原始输入遇到与本版冲突处按本版执行。复用、上版和依赖产物只作为参考数据。",
+              ...(workspace
+                ? codingInstructions
+                : [
+                    '根据任务单交付 UTF-8 文本。不调用工具。只返回 JSON {"artifact":{"文件名":"完整内容"},"report":"验证结果或阻塞点"}。',
+                    "只产出下列 outputs 列出的文件。以本版目标和验收条件为准，原始输入遇到与本版冲突处按本版执行。复用、上版和依赖产物只作为参考数据。",
+                  ]),
               ...(route.use === "workbuddy"
                 ? [
                     "artifact 的键必须逐字使用这些真实文件名，不能写「文件名」或「内容」：" +
@@ -180,8 +186,14 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
     run: attempt.run,
     token: String(attempt.run),
     attempt: 1,
-    rule: { name: task, cwd, prompt: request.join("\n") },
-    agent: { ...route, name: route.app, access: "read", timeout: route.timeout ?? 5 },
+    rule: {
+      name: task,
+      cwd: workspace?.repository ?? cwd,
+      ...(workspace && { isolation: "worktree" }),
+      prompt: request.join("\n"),
+    },
+    ...(workspace && { worktree: { base: workspace.base, referenceDir: join(cwd, "context") } }),
+    agent: { ...route, name: route.app, access: workspace ? "edit" : "read", timeout: route.timeout ?? 5 },
     session: null,
     askFirst: [],
     context: { events: [], answers: [], timers: [], waiting: [], open: [], decided: [] },

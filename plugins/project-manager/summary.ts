@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Project } from "./project.ts";
+import { worktreeHandoffs } from "./project-workspace.ts";
 
 type State = ReturnType<Project["state"]>;
 export function summarize(state: State, root: string) {
@@ -68,7 +69,14 @@ export function summarize(state: State, root: string) {
           : undefined,
     };
   });
-  return { status: state.status, manager: state.config.manager, waits, approvals, budget: state.budget };
+  return {
+    status: state.status,
+    manager: state.config.manager,
+    waits,
+    approvals,
+    budget: state.budget,
+    ...worktreeHandoffs(state.config, state.attempts, root),
+  };
 }
 
 const labels: Record<string, string> = {
