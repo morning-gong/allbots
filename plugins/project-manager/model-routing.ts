@@ -25,6 +25,8 @@ export type RoutingCapability = {
   cash: "subscription" | "unknown";
   checkedAt?: number;
   exactModel?: string;
+  /** Omit unless the real provider confirms the requested effort, not merely the launch argument. */
+  exactEffort?: string;
   /** For a registered App-default route the probe explicitly confirms that App. Not a concrete locked model. */
   defaultIdentity?: string;
   edit?: boolean;
@@ -71,6 +73,7 @@ type Reason =
   | "capability-stale"
   | "offline-only"
   | "model-unconfirmed"
+  | "effort-unconfirmed"
   | "cash-unverified"
   | "budget-unknown"
   | "pool-calls"
@@ -86,7 +89,10 @@ export type RoutingCandidate = {
   pool: string;
   eligible: boolean;
   reasons: Reason[];
-  capability?: Pick<RoutingCapability, "provenance" | "checkedAt" | "exactModel" | "defaultIdentity" | "cash">;
+  capability?: Pick<
+    RoutingCapability,
+    "provenance" | "checkedAt" | "exactModel" | "exactEffort" | "defaultIdentity" | "cash"
+  >;
   quality: Quality;
   latency: Metric;
   tokens: Metric;
@@ -594,6 +600,7 @@ export function recommendModelRoute(
           provenance: cap.provenance,
           checkedAt: cap.checkedAt,
           exactModel: cap.exactModel,
+          exactEffort: cap.exactEffort,
           defaultIdentity: cap.defaultIdentity,
           cash: cap.cash,
         };
@@ -613,6 +620,7 @@ export function recommendModelRoute(
           reason("capability-unavailable");
         if (route.model !== undefined ? cap.exactModel !== route.model : cap.defaultIdentity !== route.app)
           reason("model-unconfirmed");
+        if (route.effort !== undefined && cap.exactEffort !== route.effort) reason("effort-unconfirmed");
         if (cap.cash !== "subscription" || (s.config.cashBudget !== undefined && s.config.cashBudget !== 0))
           reason("cash-unverified");
         if (coding(s, task.id) && (!["codex", "claude", "antigravity"].includes(route.use) || cap.edit !== true))

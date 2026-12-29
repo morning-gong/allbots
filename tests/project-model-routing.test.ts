@@ -363,3 +363,18 @@ test("App-default routes need a confirmed default identity; a locked concrete mo
     "blocked",
   );
 });
+
+test("a configured effort requires independent confirmation, not a route argument echo", () => {
+  const s = state(),
+    effort = { ...fast, effort: "high" };
+  s.config.routes[0] = effort;
+  history(s, effort, 3);
+  const locked = { ...policy, lockedRoute: "fast" };
+  assert.ok(candidate(decide(s, locked, [verified(effort)]), "fast").reasons.includes("effort-unconfirmed"));
+  assert.ok(
+    candidate(decide(s, locked, [{ ...verified(effort), exactEffort: "low" }]), "fast").reasons.includes(
+      "effort-unconfirmed",
+    ),
+  );
+  assert.equal(decide(s, locked, [{ ...verified(effort), exactEffort: "high" }]).selectedRouteId, "fast");
+});
