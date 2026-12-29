@@ -39,8 +39,10 @@ export type Config = {
   cashBudget?: 0;
   maxConcurrent?: number;
   direct?: boolean;
+  directTriage?: boolean;
+  tokenBudgets?: Record<string, { limit: number; reserve: number }>;
 };
-type Revision = Pick<Task, "goal" | "outputs"> & { input?: string; regenerate?: string[] };
+type Revision = Pick<Task, "goal" | "outputs"> & { input?: string; regenerate?: string[]; dependencies?: string[] };
 export type Source = { entry: string; actor: string; id: string };
 type Input = Source & { at: string; kind: string; task?: string; version?: number; data?: unknown };
 type Approval = {
@@ -143,6 +145,26 @@ function checkOutputs(outputs: Output[]) {
   );
 }
 
+function checkDependencies(tasks: Task[]) {
+  const seen = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (task: Task) => {
+    if (seen.has(task.id)) return;
+    requireThat(!visiting.has(task.id), "任务依赖存在循环");
+    visiting.add(task.id);
+    for (const id of task.dependencies) {
+      const depended = tasks.find((item) => item.id === id);
+      requireThat(depended, `任务 ${task.id} 的依赖 ${id} 未登记`);
+      visit(depended);
+    }
+    visiting.delete(task.id);
+    seen.add(task.id);
+  };
+  for (const task of tasks) {
+    visit(task);
+  }
+}
+
 function checkConfig(c: Config) {
   requireThat(
     c.maxConcurrent === undefined || (positive(c.maxConcurrent) && c.maxConcurrent <= 32),
@@ -197,6 +219,23 @@ function checkConfig(c: Config) {
       unique(c.tasks.map((t) => t.id)),
     "任务编号、目标、输入、依赖或尝试上限无效",
   );
+  requireThat(
+    c.directTriage === undefined || (typeof c.directTriage === "boolean" && !!c.direct),
+    "Direct triage requires direct mode",
+  );
+  requireThat(
+    c.tokenBudgets === undefined ||
+      (object(c.tokenBudgets) &&
+        Object.entries(c.tokenBudgets).every(
+          ([id, budget]) =>
+            Object.hasOwn(c.pools, id) &&
+            object(budget) &&
+            positive(budget.limit) &&
+            positive(budget.reserve) &&
+            budget.reserve <= budget.limit,
+        )),
+    "Invalid token budget",
+  );
   requireThat(!c.direct || (c.routes.length === 1 && c.tasks.length === 1), "直接执行仅支持一个任务、一个模型");
   for (const task of c.tasks) {
     requireThat(
@@ -207,24 +246,8 @@ function checkConfig(c: Config) {
       "任务指定的允许路线无效",
     );
   }
-  const seen = new Set<string>();
-  const visiting = new Set<string>();
-  const visit = (task: Task) => {
-    if (seen.has(task.id)) return;
-    requireThat(!visiting.has(task.id), "任务依赖存在循环");
-    visiting.add(task.id);
-    for (const id of task.dependencies) {
-      const depended = c.tasks.find((item) => item.id === id);
-      requireThat(depended, `任务 ${task.id} 的依赖 ${id} 未登记`);
-      visit(depended);
-    }
-    visiting.delete(task.id);
-    seen.add(task.id);
-  };
-  for (const task of c.tasks) {
-    checkOutputs(task.outputs);
-    visit(task);
-  }
+  checkDependencies(c.tasks);
+  for (const task of c.tasks) checkOutputs(task.outputs);
   const names = c.tasks.flatMap((t) => t.outputs.map((o) => o.name));
   requireThat(unique(names.map((name) => name.toLowerCase())), "每个交付文件只能由一张任务单负责");
   requireThat(
@@ -249,6 +272,15 @@ function tally(s: State) {
       const attempts = s.attempts.filter((a) => a.route.pool === id);
       const counted = attempts.filter((a) => a.status === "done" && a.launch !== "not-started");
       const reserved = attempts.filter((a) => a.status !== "done").length;
+      const tokenBudget = s.config.tokenBudgets?.[id];
+      const tokenSpent = counted.reduce(
+        (sum, a) =>
+          sum +
+          (a.result?.usage?.input !== undefined && a.result.usage.output !== undefined
+            ? a.result.usage.input + a.result.usage.output
+            : Math.max(tokenBudget?.reserve ?? 0, (a.result?.usage?.input ?? 0) + (a.result?.usage?.output ?? 0))),
+        0,
+      );
       const actual = (field: "input" | "output" | "cached" | "cost") => {
         if (!counted.length) return null;
         const known = counted.flatMap((a) => a.result?.usage?.[field] ?? []);
@@ -264,6 +296,9 @@ function tally(s: State) {
           reserved,
           spent: counted.length,
           subscription: null,
+          ...(tokenBudget && {
+            tokenBudget: { ...tokenBudget, spent: tokenSpent, reserved: reserved * tokenBudget.reserve },
+          }),
           inputTokens: actual("input"),
           outputTokens: actual("output"),
           cachedInputTokens: actual("cached"),
@@ -311,12 +346,25 @@ function revise(s: State, task: Work, patch: Revision) {
   for (const item of affected(s, task)) {
     const independent = item === task;
     if (independent) {
-      const reusable = { ...item.reuse, ...item.accepted };
+      const graphChanged =
+        patch.dependencies !== undefined &&
+        JSON.stringify([...item.dependencies].sort()) !== JSON.stringify([...patch.dependencies].sort());
+      const reusable = graphChanged ? {} : { ...item.reuse, ...item.accepted };
       item.goal = patch.goal;
+      if (patch.dependencies !== undefined) {
+        requireThat(Array.isArray(patch.dependencies) && unique(patch.dependencies), "Invalid dependencies");
+        checkDependencies(s.tasks.map((t) => (t.id === item.id ? { ...t, dependencies: patch.dependencies! } : t)));
+        item.dependencies = patch.dependencies;
+      }
       if (patch.input !== undefined) item.input = patch.input;
       item.regenerateFrom = {
         ...item.regenerateFrom,
-        ...Object.fromEntries((patch.regenerate ?? []).map((name) => [name, item.version + 1])),
+        ...Object.fromEntries(
+          (graphChanged ? item.outputs.map((o) => o.name) : (patch.regenerate ?? [])).map((name) => [
+            name,
+            item.version + 1,
+          ]),
+        ),
       };
       item.outputs = patch.outputs;
       item.reuse = Object.fromEntries(
@@ -466,6 +514,32 @@ export class Project {
     const s = this.read();
     return { ...s, budget: tally(s) };
   }
+  addTask(source: Source, task: Task, routeId: string) {
+    this.change((s) => {
+      if (!sourceInput(s, source, "add-task", { data: { task, routeId } })) return;
+      requireThat(!s.config.direct && s.status !== "planning", "Cannot add tasks before planning or in direct mode");
+      const selected = route(s, routeId);
+      requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
+      checkConfig({ ...s.config, tasks: [...s.tasks, task] });
+      s.config.tasks.push(task);
+      s.tasks.push({
+        ...task,
+        priority: 0,
+        version: 1,
+        route: selected.id,
+        reason: "Owner added task",
+        versions: [{ version: 1, goal: task.goal, outputs: task.outputs }],
+      });
+      for (const approval of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision))
+        approval.decision = "superseded";
+      delete s.review;
+      delete s.confirmed;
+      delete s.delivery;
+      delete s.evidence;
+      s.status = "working";
+      evaluate(s);
+    });
+  }
   note(source: Source, data: string) {
     this.change((s) => sourceInput(s, source, "reference", { data }));
   }
@@ -529,13 +603,28 @@ export class Project {
       approval.decision = decision;
       if (decision === "increase") {
         const selected = route(s, s.tasks.find((t) => t.id === approval.task)?.route ?? s.config.manager);
-        const { pool, deficit } = approval.evidence as { pool: string; deficit: number };
+        const { pool, deficit, dimension } = approval.evidence as {
+          pool: string;
+          deficit: number;
+          dimension?: "tokens";
+        };
         requireThat(pool === selected.pool, "预算池已改变，请重新核对审批");
-        s.config.pools[pool] += Math.min(deficit, Math.max(0, this.shortage(s, selected, approval.task).deficit));
+        const shortage = this.shortage(s, selected, approval.task);
+        if (dimension === "tokens") {
+          requireThat(s.config.tokenBudgets?.[pool], "Token budget no longer exists");
+          s.config.tokenBudgets[pool].limit += Math.min(deficit, Math.max(0, shortage.tokenDeficit));
+        } else s.config.pools[pool] += Math.min(deficit, Math.max(0, shortage.deficit));
       }
       const task = s.tasks.find((t) => t.id === approval.task);
       if (decision === "pause" && task) task.paused = true;
       if (decision === "pause" && !task) {
+        const triageTask = approval.task.startsWith("@triage:")
+          ? s.tasks.find((t) => t.id === approval.task.slice("@triage:".length))
+          : undefined;
+        if (triageTask) {
+          triageTask.paused = true;
+          return;
+        }
         const question = s.questions?.find((item) => item.key === approval.task);
         if (question) question.cancelled = true;
         else s.status = "blocked";
@@ -572,7 +661,11 @@ export class Project {
         s.status = "working";
       } else if (action === "retry") {
         requireThat(
-          task.problem && object(value) && words(value.route) && words(value.change),
+          task.problem &&
+            !s.attempts.some((item) => item.task === task.id && item.status !== "done") &&
+            object(value) &&
+            words(value.route) &&
+            words(value.change),
           "重试需有上次失败原因、可用路线和本次改变",
         );
         route(s, value.route);
@@ -609,10 +702,30 @@ export class Project {
         ? 1
         : 0;
     const deficit = pool.reserved + pool.spent + final + 1 - pool.limit;
-    return { pool, deficit, final };
+    const tokenDeficit = pool.tokenBudget
+      ? pool.tokenBudget.spent +
+        pool.tokenBudget.reserved +
+        (final + 1) * pool.tokenBudget.reserve -
+        pool.tokenBudget.limit
+      : 0;
+    return { pool, deficit, final, tokenDeficit };
   }
   private reserve(s: State, r: Route, id: string) {
-    const { pool, deficit, final } = this.shortage(s, r, id);
+    const { pool, deficit, final, tokenDeficit } = this.shortage(s, r, id);
+    if (tokenDeficit > 0) {
+      approve(s, {
+        kind: "budget",
+        task: id,
+        question: "Token budget exhausted. Increase the token limit?",
+        evidence: { pool: r.pool, deficit: tokenDeficit, dimension: "tokens", ...pool.tokenBudget },
+        options: [
+          { id: "increase", quality: "Increase token limit", calls: 0 },
+          { id: "pause", quality: "Pause", calls: 0 },
+        ],
+        recommendation: "increase",
+      });
+      return false;
+    }
     if (deficit <= 0) return true;
     approve(s, {
       kind: "budget",
@@ -677,10 +790,51 @@ export class Project {
     return this.change((s) => {
       for (const approval of s.approvals.filter((a) => a.kind === "budget" && !a.decision)) {
         const selected = route(s, s.tasks.find((t) => t.id === approval.task)?.route ?? s.config.manager);
-        if (this.shortage(s, selected, approval.task).deficit <= 0) approval.decision = "superseded";
+        const shortage = this.shortage(s, selected, approval.task);
+        const dimension = (approval.evidence as { dimension?: "tokens" }).dimension;
+        if ((dimension === "tokens" ? shortage.tokenDeficit : shortage.deficit) <= 0) approval.decision = "superseded";
       }
       let id: string | undefined;
       let task: Work | undefined;
+      const triage =
+        s.status === "working" &&
+        s.config.directTriage &&
+        s.tasks.find(
+          (t) =>
+            t.problem &&
+            !t.paused &&
+            !t.cancelled &&
+            !s.attempts.some((a) => a.task === t.id && a.status !== "done") &&
+            !s.attempts.some((a) => a.task === "@triage:" + t.id && a.version === t.version) &&
+            s.attempts.filter((a) => a.task === t.id && a.version === t.version && a.launch !== "not-started").length <
+              (t.maxCalls ?? 2),
+        );
+      if (triage) {
+        const key = "@triage:" + triage.id;
+        const manager = route(s, s.config.manager);
+        if (!hold(s, key) && this.reserve(s, manager, key)) {
+          const attempt: Attempt = {
+            run: s.attempts.length + 1,
+            task: key,
+            version: triage.version,
+            route: manager,
+            reason: "Diagnose failed direct attempt",
+            outputs: [],
+            status: "reserved",
+            at: new Date().toISOString(),
+            dependencyVersions: {},
+            goal: triage.goal,
+            input: JSON.stringify({
+              problem: triage.problem,
+              task: triage.id,
+              outputs: triage.outputs,
+              prior: s.attempts.findLast((a) => a.task === triage.id)?.report,
+            }),
+          };
+          s.attempts.push(attempt);
+          return attempt;
+        }
+      }
       if (s.status === "planning") {
         id = PLAN;
         if (s.attempts.some((a) => a.task === PLAN && (a.status !== "done" || !s.managerRetry)) || hold(s, PLAN))
@@ -693,6 +847,7 @@ export class Project {
               t.route &&
               !t.paused &&
               !t.cancelled &&
+              !s.attempts.some((a) => a.task === t.id && a.status !== "done") &&
               !t.accepted &&
               !t.problem &&
               !hold(s, t.id) &&
@@ -880,6 +1035,32 @@ export class Project {
         return;
       }
       if (a.task.startsWith("@ask:")) return;
+      if (a.task.startsWith("@triage:")) {
+        const task = s.tasks.find((t) => t.id === a.task.slice("@triage:".length));
+        if (
+          task &&
+          task.version === a.version &&
+          task.problem &&
+          task.problem === JSON.parse(a.input).problem &&
+          s.approvals.some((item) => item.task === task.id && item.kind === "quality" && !item.decision) &&
+          !s.attempts.some((item) => item.task === task.id && item.status !== "done") &&
+          !task.cancelled &&
+          !task.paused &&
+          result.outcome === "done" &&
+          body.retry === true &&
+          words(body.change) &&
+          words(body.report)
+        ) {
+          const approval = s.approvals.find(
+            (item) => item.task === task.id && item.kind === "quality" && !item.decision,
+          );
+          if (approval) approval.decision = "triaged";
+          task.retry = { reason: task.problem, change: body.change.slice(0, 2000) };
+          delete task.problem;
+        }
+        evaluate(s);
+        return;
+      }
       if (a.task === PLAN) {
         const proposed = body.tasks;
         if (
@@ -931,9 +1112,9 @@ export class Project {
                 a.outputs.flatMap((o) => (passes(o, a.artifact?.[o.name]) ? [[o.name, a.artifact![o.name]]] : [])),
               )
             : {};
-        const sameDependencies = task.dependencies.every(
-          (id) => s.tasks.find((t) => t.id === id)?.version === a.dependencyVersions[id],
-        );
+        const sameDependencies =
+          Object.keys(a.dependencyVersions).length === new Set(task.dependencies).size &&
+          task.dependencies.every((id) => s.tasks.find((t) => t.id === id)?.version === a.dependencyVersions[id]);
         if (sameDependencies) {
           const latest = Object.fromEntries(
             task.outputs.flatMap((o) =>

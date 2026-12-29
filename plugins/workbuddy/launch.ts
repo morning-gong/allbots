@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { commandLine } from "../../host/command.ts";
 import { cli, explicitModel, safeCliEnv } from "./agent.ts";
 
-const [model, resume, program, prompt] = process.argv.slice(2);
-if (!model || !explicitModel(model) || !prompt) throw new Error("需要具体模型编号和任务内容");
+const [model, resume, program, prompt, promptFile] = process.argv.slice(2);
+if (!model || !explicitModel(model) || (!prompt && !promptFile)) throw new Error("需要具体模型编号和任务内容");
 const [executable, args] = commandLine([
   ...cli(program || undefined),
   "-p",
@@ -68,15 +69,18 @@ const [executable, args] = commandLine([
   "--model",
   model,
   ...(resume ? ["--resume", resume] : []),
-  "--",
-  prompt,
+  ...(promptFile ? ["--input-format", "text"] : ["--", prompt]),
 ]);
 console.log(JSON.stringify({ type: "autoloop-workbuddy-model", model }));
 const child = spawn(executable, args, {
   env: safeCliEnv(),
-  stdio: ["ignore", "inherit", "inherit"],
+  stdio: [promptFile ? "pipe" : "ignore", "inherit", "inherit"],
   windowsHide: true,
 });
+if (promptFile) {
+  child.stdin?.on("error", () => {});
+  child.stdin?.end(readFileSync(promptFile));
+}
 child.on("error", () => {
   process.exitCode = 1;
 });

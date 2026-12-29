@@ -20,6 +20,7 @@ type RuleWords = { skill?: string; prompt?: string };
 type RuleOptions = RuleWords & {
   title?: string;
   parallel?: number;
+  isolation?: "worktree";
   maxActive?: number;
   resume?: boolean;
   emits?: EventFilter;

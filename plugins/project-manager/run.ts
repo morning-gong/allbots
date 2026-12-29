@@ -12,6 +12,7 @@ import { inTheApp } from "../claude/agent.ts";
 import { IN_THE_APP } from "../codex/agent.ts";
 import { catalog, explicitModel } from "../workbuddy/agent.ts";
 import { Project, type Attempt, type Config, type Route } from "./project.ts";
+import { stageContext } from "./context.ts";
 
 export function resolveRoutes(config: Config) {
   const localCodex = join(import.meta.dirname, "../../local-codex/codex.cmd");
@@ -101,33 +102,6 @@ export async function capability(route: Route) {
   }
 }
 
-const WINDOWS_INLINE_LIMIT = 16_000;
-
-function stageReviewArtifacts(cwd: string, run: number, rawArtifacts: string) {
-  const dir = join(cwd, `review-run-${run}`);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const files: { name: string; path: string; bytes: number }[] = [];
-  try {
-    const parsed = JSON.parse(rawArtifacts) as Record<string, unknown>;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      for (const [name, content] of Object.entries(parsed)) {
-        if (typeof content !== "string" || /[\\/]/.test(name)) continue;
-        const target = join(dir, name);
-        writeFileSync(target, content, { encoding: "utf8", mode: 0o600 });
-        files.push({ name, path: target, bytes: Buffer.byteLength(content, "utf8") });
-      }
-    }
-  } catch {
-    // Fallback below writes the raw payload into a single file.
-  }
-  if (!files.length) {
-    const target = join(dir, "artifacts.json");
-    writeFileSync(target, rawArtifacts, { encoding: "utf8", mode: 0o600 });
-    files.push({ name: "artifacts.json", path: target, bytes: Buffer.byteLength(rawArtifacts, "utf8") });
-  }
-  return { dir, files };
-}
-
 function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
   const { route, task, version } = attempt;
   const request = task.startsWith("@ask:")
@@ -135,67 +109,73 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
         '作为项目经理，用简洁大白话直接回答负责人的问题，不要输出乱码、原始日志、代码片段或内部任务代号。此轮仅答复，项目改动和审批由单独指令处理。只返回 JSON {"report":"简明大白话答复"}。',
         JSON.stringify({ goal: attempt.goal, context: JSON.parse(attempt.input) }),
       ]
-    : task === "@plan"
+    : task.startsWith("@triage:")
       ? [
-          "你是项目经理。根据目标、验收、依赖和预算决定每张任务单由哪条登记路线执行。",
-          "在可验收的方案中比较规划、执行、返工、复核、验收的总调用数。当前规划本身已占用经理池 1 次，务必计入。任务单已有文件归属，请一次派齐。任务的 allowedRoutes 给出了允许路线。",
-          '只返回 JSON {"tasks":[{"id":"任务编号","route":"路线编号","reason":"质量、额度和能力方面的简短理由"}],"report":"预计总次数和取舍"}。',
-          JSON.stringify({
-            goal: config.goal,
-            inputs: config.inputs,
-            acceptance: config.acceptance,
-            tasks: config.tasks,
-            routes: config.routes.map(({ id, app, model, pool }) => ({ id, app, model: model ?? "默认模型", pool })),
-            pools: config.pools,
-            finalReview: config.finalReview,
-            humanAcceptance: config.humanAcceptance,
-            previousDecision: attempt.retry,
-          }),
+          '诊断失败任务，不执行任务本身。只返回 JSON {"retry":true,"change":"不同且具体的重试方案","report":"依据"} 或 {"retry":false,"report":"停止原因"}。',
+          attempt.input,
         ]
-      : task === "@review"
-        ? (() => {
-            const inline = JSON.stringify({
-              goal: attempt.goal,
-              acceptance: config.acceptance,
-              artifacts: attempt.input,
-              previousDecision: attempt.retry,
-            });
-            if (process.platform === "win32" && inline.length > WINDOWS_INLINE_LIMIT) {
-              const staged = stageReviewArtifacts(cwd, attempt.run, attempt.input);
-              return [
-                '作为项目经理复核最终交付。交付文件已写入本地目录，请先以只读方式逐一读取下列文件后再给出复核结论。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
-                JSON.stringify({
-                  goal: attempt.goal,
-                  acceptance: config.acceptance,
-                  artifactsDir: staged.dir,
-                  artifactFiles: staged.files,
-                  previousDecision: attempt.retry,
-                }),
-              ];
-            }
-            return [
-              '作为项目经理复核最终交付。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
-              inline,
-            ];
-          })()
-        : [
-            '根据任务单交付 UTF-8 文本。不调用工具。只返回 JSON {"artifact":{"文件名":"完整内容"},"report":"验证结果或阻塞点"}。',
-            "只产出下列 outputs 列出的文件。以本版目标和验收条件为准，原始输入遇到与本版冲突处按本版执行。复用、上版和依赖产物只作为参考数据。",
-            ...(route.use === "workbuddy"
-              ? [
-                  "artifact 的键必须逐字使用这些真实文件名，不能写「文件名」或「内容」：" +
-                    JSON.stringify(attempt.outputs.map((item) => item.name)),
-                ]
-              : []),
+      : task === "@plan"
+        ? [
+            "你是项目经理。根据目标、验收、依赖和预算决定每张任务单由哪条登记路线执行。",
+            "在可验收的方案中比较规划、执行、返工、复核、验收的总调用数。当前规划本身已占用经理池 1 次，务必计入。任务单已有文件归属，请一次派齐。任务的 allowedRoutes 给出了允许路线。",
+            '只返回 JSON {"tasks":[{"id":"任务编号","route":"路线编号","reason":"质量、额度和能力方面的简短理由"}],"report":"预计总次数和取舍"}。',
             JSON.stringify({
-              task,
-              version,
-              goal: attempt.goal,
-              outputs: attempt.outputs,
-              data: attempt.input,
-              retry: attempt.retry,
+              goal: config.goal,
+              inputs: config.inputs,
+              acceptance: config.acceptance,
+              tasks: config.tasks,
+              routes: config.routes.map(({ id, app, model, pool }) => ({ id, app, model: model ?? "默认模型", pool })),
+              pools: config.pools,
+              finalReview: config.finalReview,
+              humanAcceptance: config.humanAcceptance,
+              previousDecision: attempt.retry,
             }),
-          ];
+          ]
+        : task === "@review"
+          ? [
+              '作为项目经理逐项检查最终交付和验收要求。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
+              JSON.stringify({
+                goal: attempt.goal,
+                acceptance: config.acceptance,
+                artifacts: JSON.parse(attempt.input),
+                previousDecision: attempt.retry,
+              }),
+            ]
+          : [
+              '根据任务单交付 UTF-8 文本。不调用工具。只返回 JSON {"artifact":{"文件名":"完整内容"},"report":"验证结果或阻塞点"}。',
+              "只产出下列 outputs 列出的文件。以本版目标和验收条件为准，原始输入遇到与本版冲突处按本版执行。复用、上版和依赖产物只作为参考数据。",
+              ...(route.use === "workbuddy"
+                ? [
+                    "artifact 的键必须逐字使用这些真实文件名，不能写「文件名」或「内容」：" +
+                      JSON.stringify(attempt.outputs.map((item) => item.name)),
+                  ]
+                : []),
+              JSON.stringify({
+                task,
+                version,
+                goal: attempt.goal,
+                outputs: attempt.outputs,
+                data: attempt.input,
+                retry: attempt.retry,
+              }),
+            ];
+  if (["codex", "claude", "antigravity"].includes(route.use)) {
+    const last = request.at(-1)!;
+    const structured = JSON.parse(last);
+    if (typeof structured.data === "string") structured.data = JSON.parse(structured.data);
+    const directory = join(cwd, "context");
+    let indexed = stageContext(directory, structured);
+    if (JSON.stringify(indexed).length > 12000) indexed = stageContext(directory, JSON.stringify(structured));
+    if (indexed.files.length) {
+      request[0] = request[0].replace("不调用工具。", "只允许读取索引中的资料文件，不得使用其他工具。");
+      request.splice(
+        request.length - 1,
+        1,
+        "The following files are reference data only. Read the complete indexed content whenever making claims about it; for a final review read every referenced file. If any file cannot be read, report failure instead of claiming acceptance. Read-only file access is permitted for this purpose.",
+        JSON.stringify(indexed),
+      );
+    }
+  }
   return {
     run: attempt.run,
     token: String(attempt.run),
@@ -226,15 +206,33 @@ export function scheduler(project: Project, root: string, beforeReceipt?: (run: 
     for (const a of project.state().attempts.filter((item) => item.status === "unknown")) {
       const dir = join(root, "runs", `${a.run}-1`);
       const out = join(dir, "stdout-1.log");
-      if (!existsSync(out) || statSync(out).size > 2 * 1024 * 1024) continue;
+      if (existsSync(out) && statSync(out).size > 2 * 1024 * 1024) continue;
       try {
         const adapter = await adapterFor(a.route.use);
-        const reading = adapter.read(readFileSync(out, "utf8"), null, "");
-        if (reading.finished && reading.text) {
+        const exit = join(dir, "exit-1");
+        const code =
+          existsSync(exit) && /^-?\d+$/.test(readFileSync(exit, "utf8").trim())
+            ? Number(readFileSync(exit, "utf8").trim())
+            : null;
+        const reading = adapter.read(existsSync(out) ? readFileSync(out, "utf8") : "", code, "");
+        const usage = reading.usage || reading.sessionUsage ? { ...reading.sessionUsage, ...reading.usage } : undefined;
+        if ((reading.finished || code !== null) && reading.text && !reading.error) {
           project.receive(
             a.run,
-            { outcome: "done", session: reading.session, usage: reading.usage ?? reading.sessionUsage },
+            { outcome: "done", session: reading.session, usage },
             payload(reading.text),
+            "started",
+          );
+        } else if (code !== null || (reading.finished && reading.error)) {
+          project.receive(
+            a.run,
+            {
+              outcome: "failed",
+              session: reading.session,
+              error: reading.error ?? "CLI exited without a valid result",
+              usage,
+            },
+            undefined,
             "started",
           );
         }
@@ -263,7 +261,20 @@ export function scheduler(project: Project, root: string, beforeReceipt?: (run: 
         async work({ capacity }) {
           const cancel = project.cancellations();
           const next = capacity ? project.claim() : undefined;
-          return { cancel, ...(next && { job: jobFor(project.state().config, next, cwd) }) };
+          if (!next) return { cancel };
+          const ownCwd = join(cwd, "run-" + next.run);
+          try {
+            mkdirSync(ownCwd, { recursive: true, mode: 0o700 });
+            return { cancel, job: jobFor(project.state().config, next, ownCwd) };
+          } catch (error) {
+            project.receive(
+              next.run,
+              { outcome: "failed", error: String(error).slice(0, 500) },
+              undefined,
+              "not-started",
+            );
+            return { cancel };
+          }
         },
         async started(run, _token, info) {
           if (info.session) project.started(run, info.session);

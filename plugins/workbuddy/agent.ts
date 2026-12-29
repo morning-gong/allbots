@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { join, dirname } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { commandLine } from "../../host/command.ts";
 import type { Adapter, Reading } from "../../worker/agents.ts";
@@ -91,6 +91,8 @@ export function inspect(stdout: string, code: number | null): Reading {
           ].filter(([, count]) => Number.isSafeInteger(count) && count >= 0),
         );
       }
+      if (typeof e.total_cost_usd === "number" && Number.isFinite(e.total_cost_usd) && e.total_cost_usd >= 0)
+        seen.usage = { ...seen.usage, cost: e.total_cost_usd };
       if (e.subtype !== "success" || e.is_error === true)
         seen.error = "WorkBuddy 本轮未成功，请检查官方 CLI 的登录、模型授权和额度";
       else if (
@@ -117,7 +119,13 @@ export default {
       turn.model,
       turn.resume ?? "",
       turn.program ?? process.env.WORKBUDDY_CLI_ENTRY ?? "",
-      turn.prompt,
+      ...(turn.prompt.length > 12000 || Buffer.byteLength(turn.prompt) > 24000
+        ? (() => {
+            const file = join(turn.folder, "workbuddy-prompt.txt");
+            writeFileSync(file, turn.prompt, { encoding: "utf8", mode: 0o600 });
+            return ["", file];
+          })()
+        : [turn.prompt]),
     ];
   },
   read: (stdout, code) => inspect(stdout, code),

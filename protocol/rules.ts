@@ -81,6 +81,7 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
     ["when", isObject, "要是一个对象"],
     ["to", isKeyOf(rules.agents), `不是已登记的 Agent：${isObject(rule) ? rule.to : ""}`],
     ["cwd", isFolder, FOLDER],
+    ["isolation", (value) => value === "worktree", "worktree", true],
     ["skill", isText, NOT_EMPTY, true],
     ["prompt", isText, NOT_EMPTY, true],
     ["title", isTitle, "要是字母或数字开头、不含空白的一个词，占位符只能用 {id}、{subject}", true],

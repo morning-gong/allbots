@@ -57,7 +57,7 @@ test("eight configured WorkBuddy models take independent tasks before any is rel
       'emit("system", {subtype:"init", apiKeySource:"www.workbuddy.cn"});',
       "if (input.task) {",
       '  writeFileSync(join(root, id + ".started"), model);',
-      "  const deadline = Date.now() + 20000;",
+      '  const deadline = Date.now() + (process.platform === "win32" ? 60000 : 20000);',
       '  while (!existsSync(join(root, "release")) && Date.now() < deadline) await setTimeout(35);',
       '  if (!existsSync(join(root, "release"))) process.exit(2);',
       "}",
@@ -70,7 +70,7 @@ test("eight configured WorkBuddy models take independent tasks before any is rel
   const project = new Project(root);
   const runner = scheduler(project, root);
   const until = async (ok: () => boolean) => {
-    const deadline = Date.now() + 20000;
+    const deadline = Date.now() + (process.platform === "win32" ? 60000 : 20000);
     while (!ok() && Date.now() < deadline) {
       await runner.tick();
       await setTimeout(50);

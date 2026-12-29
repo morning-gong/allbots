@@ -30,3 +30,5 @@ Type checking passed on Windows. The targeted Windows suite passed 11 of 12 test
 ## Attribution
 
 Based on [KKKKhazix/agent-autoloop](https://github.com/KKKKhazix/agent-autoloop), the original [agent-autoloop Skill](https://github.com/KKKKhazix/agent-autoloop/tree/dd4187a/skills/agent-autoloop), and upstream commit `dd4187a`. allbots adds cross-app project management, model routing, shared budgets, and project-level acceptance. Distributed with the original [MIT license and copyright notice](LICENSE).
+
+For concurrent edits to a trusted Git repository, set `isolation: "worktree"` on a rule. Each attempt works in an independent checkout and branch; work is retained for explicit integration. This is not a security sandbox. See the [protocol](docs/protocol.md#independent-working-copies).

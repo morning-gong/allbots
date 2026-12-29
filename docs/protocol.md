@@ -572,3 +572,7 @@ Ship 使用本引擎仓库的 `plugins/delivery/action.yml`，项目固定到发
 `/v1` 单独算：只有 HTTP 接口不兼容时才变，软件到 2.0 不等于协议到 `/v2`。发出去的版本不再改，有问题就发下一个号。
 
 常规改动一天最多发一版；崩溃、丢数据、安全问题、装不上的修复随时发。只改文档、测试、CI 的不发。大改动可以先发试用版（`v1.2.0-rc.1`），安装和 `update` 不会装到它。
+
+### Independent working copies
+
+For a trusted Git checkout, a rule may set `isolation: "worktree"`. The worker creates a separate named branch and worktree from the checkout's committed HEAD for each run/attempt, and reuses it for that attempt's receipt repair/restart. It does not copy uncommitted changes, merge, push, or delete the user's work. Worktrees are retained in the worker's worktrees directory (next to runs); integrate or remove them explicitly using Git. This isolates normal relative-path edits, not arbitrary filesystem access: keep the adapter's normal sandbox/access setting. A new run gets a new checkout, so a resumed session must not assume its earlier files are present. If Git cannot create or validate the checkout, the launch fails rather than editing the original directory. Existing rules without the field retain their behavior.

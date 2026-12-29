@@ -437,6 +437,7 @@
             "cwd": {
               "type": "string"
             },
+            "isolation": { "const": "worktree" },
             "skill": {
               "type": "string"
             },

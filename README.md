@@ -55,3 +55,5 @@ node bin/agent-autoloop.ts project status my-project
 allbots 是站在 **数字生命卡兹克（KKKKhazix）** 的 [agent-autoloop](https://github.com/KKKKhazix/agent-autoloop) 及其[同名原始 Skill](https://github.com/KKKKhazix/agent-autoloop/tree/dd4187a/skills/agent-autoloop) 上的独立扩展，基于上游提交 [`dd4187a`](https://github.com/KKKKhazix/agent-autoloop/commit/dd4187a)。上游提供事件调度、运行回执、暂停等待和会话恢复等底座；allbots 的主要扩展是可指定经理的跨 App 项目流程、多模型并行、共享预算和集中验收。
 
 仓库保留上游版权声明与 [MIT 许可证](LICENSE)。项目名称及第三方服务名称只用于说明，不表示官方合作或背书。
+
+需要多个 Agent 修改同一 Git 仓库时，可在可信规则中设置 `isolation: "worktree"`。每轮在独立 Git 工作树和分支运行；默认不自动合并或推送。它不是安全沙箱，仍须配置适当的 Agent 权限。详见[协议](docs/protocol.md#independent-working-copies)。

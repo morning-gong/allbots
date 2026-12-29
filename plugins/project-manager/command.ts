@@ -168,6 +168,7 @@ export default async function projectCommand([action, id, extra, last]: string[]
       const data = json(last);
       const source = { entry: extra, actor: userInfo().username, id: data.id };
       if (data.kind === "update") project.update(source, data.task, data.version, data.patch);
+      else if (data.kind === "add-task") project.addTask(source, data.task, data.route);
       else if (data.kind === "decision") project.decide(source, data.approval, data.decision);
       else if (data.kind === "manager") {
         const selected = state.config.routes.find((r) => r.id === data.route);

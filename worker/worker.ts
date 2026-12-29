@@ -2,7 +2,7 @@
 // job. An agent runs detached, in its own process group, writing to files, so the worker can stop and come back and
 // find it still going, or finished. A job is saved before anything slow happens; a result is saved before it's handed
 // in and stays until the hub has taken it.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -28,6 +28,7 @@ import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
+import { isolatedCwd } from "./worktree.ts";
 
 const DEFAULT_RUNS = path.join(HOME, "worker", "runs");
 const NOTHING: Usage = { input: 0, output: 0, cached: 0, cost: 0 };
@@ -146,6 +147,15 @@ async function alive(entry: Entry, timeout?: number): Promise<boolean | null> {
     // failure) means we could not look, which is not the same as it being gone.
     const status = (error as { code?: unknown }).code;
     if (process.platform !== "win32" && status === 1) return false;
+    if (process.platform === "win32") {
+      // CIM may be unavailable under a restricted account. A missing supervisor is still a proven stop:
+      // closing its Windows job ends all descendants. A live but inaccessible PID is not proof.
+      try {
+        process.kill(entry.pid, 0);
+      } catch (failure) {
+        if ((failure as NodeJS.ErrnoException).code === "ESRCH") return false;
+      }
+    }
     return null;
   }
 }
@@ -209,6 +219,11 @@ export function createWorker({
 }: WorkerOptions) {
   const runs = managed?.runs ?? DEFAULT_RUNS;
   const lastProbe = new Map<number, number>();
+  const localSupervisors = new Map<string, ChildProcess>();
+  const localAlive = (entry: Entry) => {
+    const child = localSupervisors.get(marker(entry));
+    return child ? !!child.pid && child.exitCode === null && child.signalCode === null : undefined;
+  };
   let claim = randomUUID();
   let unreachableSince: number | null = null;
   let told = false;
@@ -234,6 +249,7 @@ export function createWorker({
 
   /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
   function launch(entry: Entry, adapter: Adapter, prompt: string) {
+    localSupervisors.delete(marker(entry));
     entry.turn += 1;
     entry.launchedAt = now();
     entry.usageBaseline = entry.resume ? loadUsage(entry.job.agent.use, entry.resume) : undefined;
@@ -243,7 +259,8 @@ export function createWorker({
     delete entry.why;
     save(entry);
     const { rule, agent } = entry.job;
-    const cwd = rule.cwd.replace(/^~(?=[/\\])/, homedir());
+    const originalCwd = rule.cwd.replace(/^~(?=[/\\])/, homedir());
+    const cwd = rule.isolation === "worktree" ? isolatedCwd(originalCwd, entry.dir) : originalCwd;
     const turn: Turn = {
       prompt,
       session: entry.session,
@@ -283,6 +300,7 @@ export function createWorker({
             stdio: ["ignore", output, errors],
           },
         );
+        localSupervisors.set(marker(entry), child);
         child.on("error", (error) => log(`run ${entry.run}: ${error}`));
         child.unref();
         entry.pid = child.pid;
@@ -478,7 +496,9 @@ export function createWorker({
     const { exit } = files(entry);
     const exitCode = () => (existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     if (entry.stopping !== undefined) {
-      const going = await groupAlive(entry, managed ? PROCESS_PROBE_MS : undefined);
+      const going =
+        (process.platform === "win32" ? localAlive(entry) : undefined) ??
+        (await groupAlive(entry, managed ? PROCESS_PROBE_MS : undefined));
       const overdue = now() - entry.stopping > STOP_GRACE;
       if (going === true) {
         if (overdue) signal(entry, "SIGKILL");
@@ -505,7 +525,7 @@ export function createWorker({
     if (!early?.finished && (!managed || now() - (lastProbe.get(entry.run) ?? -Infinity) >= PROCESS_PROBE_MS)) {
       if (managed) lastProbe.set(entry.run, now());
       // The shell can publish its exit between the first file check and the process lookup.
-      const looking = await alive(entry, managed ? PROCESS_PROBE_MS : undefined);
+      const looking = localAlive(entry) ?? (await alive(entry, managed ? PROCESS_PROBE_MS : undefined));
       if (looking === false) return conclude(entry, adapter, exitCode());
       if (looking === null && !blind) log("couldn't inspect processes; runs count as going until they end or time out");
       blind = looking === null;
@@ -588,6 +608,7 @@ export function createWorker({
     }
     unlinkSync(path.join(entry.dir, "entry.json"));
     lastProbe.delete(entry.run);
+    localSupervisors.delete(marker(entry));
   }
 
   /** Nothing else can tell the owner when the hub is what's gone. */
