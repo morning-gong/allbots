@@ -1,0 +1,295 @@
+// The loopback reader token authorizes one current launch, not the host filesystem or another project's memory.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  createMemoryAccess,
+  readMemoryAudit,
+  type MemoryAccessState,
+  type MemoryReadRequest,
+} from "../plugins/project-manager/memory-access.ts";
+
+const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+const snapshotRevision = hash("initial snapshot");
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "memory-access-"));
+  const state: MemoryAccessState = {
+    config: { memorySharing: { enabled: true, readers: { reader: { tasks: ["writer"] } } } },
+    tasks: [
+      { id: "reader", version: 1, route: "route-r" },
+      { id: "writer", version: 1, route: "route-w", accepted: { "one.txt": "original" } },
+      { id: "summary", version: 1, route: "route-s" },
+    ],
+    attempts: [
+      { run: 1, task: "writer", version: 1, route: { id: "route-w" }, status: "done" },
+      { run: 2, task: "reader", version: 1, route: { id: "route-r" }, status: "reserved" },
+      { run: 3, task: "summary", version: 1, route: { id: "route-s" }, status: "reserved" },
+      { run: 4, task: "@review", version: 1, route: { id: "qa" }, status: "reserved" },
+    ],
+  };
+  let text = "original";
+  let revision = snapshotRevision;
+  let reads = 0;
+  const callbacks = {
+    state: () => state,
+    snapshot: (requested?: string) =>
+      requested && requested !== revision
+        ? undefined
+        : { format: "allbots-project-memory-v1", revision, summary: "shared" },
+    readEvidence: (req: MemoryReadRequest) => {
+      reads++;
+      return {
+        text,
+        sha256: hash(text),
+        bytes: Buffer.byteLength(text),
+        task: req.targetTask,
+        run: req.run,
+        version: req.version,
+        producerVersion: req.version,
+        name: req.name,
+        kind: req.kind,
+      };
+    },
+  };
+  return {
+    root,
+    state,
+    callbacks,
+    setText: (value: string) => {
+      text = value;
+    },
+    setRevision: (value: string) => {
+      revision = value;
+    },
+    reads: () => reads,
+  };
+}
+const request = (id: string, extra: Partial<MemoryReadRequest> = {}) => ({
+  id,
+  kind: "artifact",
+  targetTask: "writer",
+  run: 1,
+  version: 1,
+  name: "one.txt",
+  ...extra,
+});
+async function post(url: string, token: string | undefined, body: unknown, options: RequestInit = {}) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(token && { authorization: "Bearer " + token }),
+      ...options.headers,
+    },
+    body: JSON.stringify(body),
+    ...options,
+  });
+  const value = (await response.json()) as {
+    ok: boolean;
+    data?: { text?: string; revision?: string };
+    sha256?: string;
+    error?: string;
+  };
+  return { status: response.status, value, headers: response.headers };
+}
+
+test("only permitted source slices are returned, authenticated replay is idempotent and mutated evidence stays stale across restarts", async () => {
+  const f = fixture();
+  let service = createMemoryAccess(f.root, f.callbacks);
+  const other = fixture(),
+    otherService = createMemoryAccess(other.root, other.callbacks);
+  try {
+    const url = await service.ready(),
+      otherUrl = await otherService.ready();
+    const reader = service.grant(f.state.attempts[1])!,
+      summary = service.grant(f.state.attempts[2])!;
+    assert.equal(reader.url, url);
+    assert.equal(reader.readerRun, 2);
+    assert.equal(service.grant(f.state.attempts[1])?.token, reader.token);
+    assert.equal(service.grant(f.state.attempts[0]), undefined);
+    assert.equal(service.grant(f.state.attempts[3]), undefined);
+    assert.equal((await post(otherUrl, reader.token, { id: "cross", kind: "snapshot" })).status, 401);
+    assert.equal((await post(url, undefined, { id: "unauth", kind: "snapshot" })).status, 401);
+    const shared = await post(url, summary.token, { id: "summary", kind: "snapshot" });
+    assert.equal(shared.status, 200);
+    assert.equal(shared.value.data?.revision, snapshotRevision);
+    f.setRevision(hash("later snapshot"));
+    assert.equal((await post(url, summary.token, { id: "summary", kind: "snapshot" })).status, 409);
+    assert.equal(shared.headers.get("access-control-allow-origin"), null);
+    assert.equal((await post(url, summary.token, request("denied"))).status, 403);
+    assert.equal(
+      (await post(url, reader.token, request("source-denied", { kind: "source", name: "src/file.ts" }))).status,
+      403,
+    );
+
+    const body = request("one", { expectedSha256: hash("original") });
+    const original = await post(url, reader.token, body);
+    assert.equal(original.status, 200);
+    assert.equal(original.value.data?.text, "original");
+    assert.deepEqual((await post(url, reader.token, body)).value, original.value);
+    assert.equal(service.audit().filter((row) => row.readerRun === 2 && row.state === "ok").length, 1);
+    assert.equal((await post(url, reader.token, request("one", { name: "different.txt" }))).status, 409);
+    f.setText("altered");
+    assert.equal((await post(url, reader.token, body)).status, 409);
+    assert.equal(
+      (await post(url, reader.token, request("wrong-hash", { expectedSha256: hash("original") }))).status,
+      409,
+    );
+    await service.close();
+    assert.ok(!JSON.stringify(readMemoryAudit(f.root)).includes(reader.token));
+    service = createMemoryAccess(f.root, f.callbacks);
+    const restarted = await service.ready(),
+      newGrant = service.grant(f.state.attempts[1])!;
+    assert.equal(newGrant.token, reader.token);
+    assert.equal((await post(restarted, newGrant.token, body)).status, 409);
+    assert.equal(service.audit().filter((row) => row.readerRun === 2 && row.state === "ok").length, 1);
+  } finally {
+    await service.close();
+    await otherService.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    await rm(other.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test("a still-authorized reader cannot receive a slice whose accepted source changed while evidence was being prepared", async () => {
+  const f = fixture();
+  f.state.config.memorySharing!.readers!.reader.source = true;
+  let release!: () => void, entered!: () => void;
+  const waiting = new Promise<void>((r) => {
+    release = r;
+  });
+  const seen = new Promise<void>((r) => {
+    entered = r;
+  });
+  let wait = false;
+  const service = createMemoryAccess(f.root, {
+    ...f.callbacks,
+    async readEvidence(req) {
+      const evidence = f.callbacks.readEvidence(req);
+      if (wait) {
+        entered();
+        await waiting;
+      }
+      return evidence;
+    },
+  });
+  try {
+    const url = await service.ready(),
+      token = service.grant(f.state.attempts[1])!.token;
+    const selected = request("source", { kind: "source", name: "src/facts.ts" });
+    assert.equal((await post(url, token, selected)).status, 200);
+    wait = true;
+    const pending = post(url, token, request("during-change"));
+    await seen;
+    f.state.tasks[1].accepted = { "one.txt": "changed despite same version" };
+    release();
+    const stale = await pending;
+    assert.equal(stale.status, 409);
+    assert.equal(stale.value.data, undefined);
+    assert.equal(service.audit().find((row) => row.state === "stale-read")?.resultSha256, null);
+  } finally {
+    release();
+    await service.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test("grants follow current active task, route, version and policy; in-flight revocation prevents data return", async () => {
+  const f = fixture();
+  let release!: () => void, entered!: () => void;
+  const waiting = new Promise<void>((r) => {
+    release = r;
+  });
+  const seen = new Promise<void>((r) => {
+    entered = r;
+  });
+  const service = createMemoryAccess(f.root, {
+    ...f.callbacks,
+    async readEvidence(req) {
+      entered();
+      await waiting;
+      return f.callbacks.readEvidence(req);
+    },
+  });
+  try {
+    const url = await service.ready();
+    const attempt = f.state.attempts[1],
+      task = f.state.tasks[0];
+    const token = service.grant(attempt)!.token;
+    attempt.status = "unknown";
+    assert.equal(service.grant(attempt), undefined);
+    assert.equal((await post(url, token, { id: "unknown", kind: "snapshot" })).status, 401);
+    attempt.status = "reserved";
+    task.version = 2;
+    assert.equal((await post(url, token, { id: "version", kind: "snapshot" })).status, 401);
+    task.version = 1;
+    task.route = "new-route";
+    assert.equal((await post(url, token, { id: "route", kind: "snapshot" })).status, 401);
+    task.route = "route-r";
+    f.state.config.memorySharing!.readers!.reader.source = true;
+    assert.equal((await post(url, token, { id: "policy", kind: "snapshot" })).status, 401);
+    const updated = service.grant(attempt)!.token;
+    assert.notEqual(updated, token);
+    const pending = post(url, updated, request("race", { kind: "source", name: "src/facts.ts" }));
+    await seen;
+    task.cancelled = true;
+    release();
+    const stopped = await pending;
+    assert.equal(stopped.status, 401);
+    assert.equal(stopped.value.data, undefined);
+    task.cancelled = false;
+    attempt.status = "done";
+    assert.equal((await post(url, updated, { id: "done", kind: "snapshot" })).status, 401);
+  } finally {
+    release();
+    await service.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test("HTTP accepts only bounded authenticated structured reads, rejects traversal/extras, and never starts when disabled", async () => {
+  const f = fixture();
+  f.state.config.memorySharing!.enabled = false;
+  assert.throws(() => createMemoryAccess(f.root, f.callbacks));
+  assert.deepEqual(readMemoryAudit(f.root), []);
+  assert.equal(existsSync(join(f.root, "memory-access.key")), false);
+  f.state.config.memorySharing!.enabled = true;
+  const service = createMemoryAccess(f.root, f.callbacks);
+  try {
+    const url = await service.ready(),
+      token = service.grant(f.state.attempts[1])!.token;
+    for (const body of [
+      { ...request("extra"), absolutePath: "/tmp/secret" },
+      request("escape", { name: "../secret.txt" }),
+      request("windows", { name: "C:\\secret.txt" }),
+      request("abs", { name: "/etc/passwd" }),
+      request("nested-escape", { name: "src/../../secret" }),
+      request("hash", { expectedSha256: "malformed" }),
+      { id: "bad-revision", kind: "snapshot", revision: "latest" },
+      { id: token, kind: "snapshot" },
+    ])
+      assert.equal((await post(url, token, body)).status, 400);
+    assert.equal((await post(url, token, { id: "oversized", kind: "snapshot", pad: "x".repeat(9000) })).status, 413);
+    const wrongMethod = await fetch(url, { method: "DELETE", headers: { authorization: "Bearer " + token } });
+    assert.equal(wrongMethod.status, 405);
+    const origin = await fetch(url, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + token,
+        origin: "https://outside.example",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "origin", kind: "snapshot" }),
+    });
+    assert.equal(origin.status, 403);
+    assert.equal(f.reads(), 0);
+    assert.ok(!JSON.stringify(service.audit()).includes(token));
+  } finally {
+    await service.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});

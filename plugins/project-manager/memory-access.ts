@@ -1,0 +1,733 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+const KEY = "memory-access.key";
+const DB = "memory-access.sqlite";
+const LIMIT = 8192;
+const MAX_EVIDENCE = 128 * 1024;
+const MAX_RESPONSE = 512 * 1024;
+const MAX_REQUESTS = 512;
+const SHA = /^[a-f0-9]{64}$/;
+const ID = /^[A-Za-z0-9_.:-]{1,96}$/;
+const TASK = /^[a-z][a-z0-9-]{0,47}$/;
+const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const bytes = (text: string) => Buffer.byteLength(text, "utf8");
+const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+const object = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const positive = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+export type MemorySharingPolicy = {
+  enabled: boolean;
+  readers?: Record<string, { tasks: string[]; source?: true }>;
+};
+export type MemoryReaderAttempt = {
+  run: number;
+  task: string;
+  version: number;
+  route: { id: string };
+  status: "reserved" | "unknown" | "done";
+  dependencyVersions?: Record<string, number>;
+};
+export type MemoryAccessState = {
+  config: { memorySharing?: MemorySharingPolicy };
+  tasks: {
+    id: string;
+    version: number;
+    route?: string;
+    accepted?: unknown;
+    acceptedRun?: number;
+    dependencies?: string[];
+    cancelled?: boolean;
+    paused?: boolean;
+  }[];
+  attempts: MemoryReaderAttempt[];
+  approvals?: { task: string; decision?: string }[];
+};
+export type MemoryReadRequest = {
+  id: string;
+  kind: "artifact" | "source";
+  targetTask: string;
+  run: number;
+  version: number;
+  name: string;
+  expectedSha256?: string;
+};
+export type MemorySnapshotRequest = { id: string; kind: "snapshot"; revision?: string };
+type Request = MemoryReadRequest | MemorySnapshotRequest;
+export type MemoryEvidence = {
+  text: string;
+  sha256: string;
+  bytes: number;
+  task: string;
+  run: number;
+  version: number;
+  producerVersion: number;
+  name: string;
+  kind: "artifact" | "source";
+};
+export type MemoryAccessCallbacks = {
+  state: () => MemoryAccessState;
+  snapshot: (revision?: string) => unknown | Promise<unknown>;
+  readEvidence: (request: MemoryReadRequest) => MemoryEvidence | undefined | Promise<MemoryEvidence | undefined>;
+};
+export type MemoryGrant = { url: string; token: string; readerRun: number };
+export type MemoryAuditRecord = {
+  readerRun: number;
+  readerTask: string;
+  readerVersion: number;
+  readerRoute: string;
+  idHash: string;
+  scopeHash: string;
+  requestHash: string;
+  kind: Request["kind"];
+  targetTask: string | null;
+  targetRun: number | null;
+  targetVersion: number | null;
+  targetName: string | null;
+  requestedRevision: string | null;
+  requestedSha256: string | null;
+  resultRevision: string | null;
+  resultSha256: string | null;
+  resultBytes: number | null;
+  responseSha256: string | null;
+  state: string;
+  status: number;
+  at: string;
+};
+type Scope = {
+  run: number;
+  task: string;
+  version: number;
+  route: string;
+  hash: string;
+  allowed: Set<string>;
+  source: boolean;
+};
+type Success = {
+  status: 200;
+  state: "ok";
+  data: unknown;
+  sha256: string;
+  bytes: number;
+  responseSha256: string;
+  revision?: string;
+};
+type Failure = { status: number; state: string };
+type Outcome = Success | Failure;
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+// Canonical JSON keeps policy and response identity independent of property insertion order. Source strings are
+// never normalized or truncated: the evidence digest covers precisely the UTF-8 returned to the reader.
+function stableJson(value: unknown): string {
+  function sort(item: unknown): unknown {
+    if (Array.isArray(item)) return item.map(sort);
+    if (object(item))
+      return Object.fromEntries(
+        Object.keys(item)
+          .sort()
+          .filter((key) => item[key] !== undefined)
+          .map((key) => [key, sort(item[key])]),
+      );
+    return item;
+  }
+  const encoded = JSON.stringify(sort(value));
+  assert(typeof encoded === "string", "Non-JSON memory data");
+  return encoded;
+}
+function checkPrivate(path: string) {
+  const stat = lstatSync(path);
+  assert(stat.isFile() && !stat.isSymbolicLink(), "Invalid memory access file");
+  // Windows privacy is inherited from the owner-controlled project directory; Unix files must be owner-only.
+  assert(process.platform === "win32" || !(stat.mode & 0o077), "Memory access file must be private");
+  return stat;
+}
+function privateCreate(path: string, data: Buffer) {
+  try {
+    writeFileSync(path, data, { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  return checkPrivate(path);
+}
+function readKey(root: string) {
+  const path = join(root, KEY);
+  const stat = privateCreate(path, randomBytes(32));
+  assert(stat.size === 32, "Invalid memory access key");
+  const key = readFileSync(path);
+  assert(key.length === 32, "Invalid memory access key");
+  return key;
+}
+function openAudit(root: string): DatabaseSync {
+  const path = join(root, DB);
+  privateCreate(path, Buffer.alloc(0));
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA busy_timeout=2000; PRAGMA journal_mode=DELETE;");
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS reads (" +
+      "readerRun INTEGER NOT NULL, readerTask TEXT NOT NULL, readerVersion INTEGER NOT NULL, readerRoute TEXT NOT NULL," +
+      "idHash TEXT NOT NULL, scopeHash TEXT NOT NULL, requestHash TEXT NOT NULL, kind TEXT NOT NULL," +
+      "targetTask TEXT, targetRun INTEGER, targetVersion INTEGER, targetName TEXT, requestedRevision TEXT, requestedSha256 TEXT," +
+      "resultRevision TEXT, resultSha256 TEXT, resultBytes INTEGER, responseSha256 TEXT," +
+      "state TEXT NOT NULL, status INTEGER NOT NULL, at TEXT NOT NULL, PRIMARY KEY(readerRun,idHash))",
+  );
+  return db;
+}
+function auditRows(db: DatabaseSync, limit = 200): MemoryAuditRecord[] {
+  assert(Number.isSafeInteger(limit) && limit > 0 && limit <= 1000, "Invalid audit limit");
+  return db.prepare("SELECT * FROM reads ORDER BY rowid DESC LIMIT ?").all(limit) as unknown as MemoryAuditRecord[];
+}
+export function readMemoryAudit(root: string, limit = 200): MemoryAuditRecord[] {
+  if (!existsSync(root)) return [];
+  const path = join(realpathSync(root), DB);
+  if (!existsSync(path)) return [];
+  checkPrivate(path);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return auditRows(db, limit);
+  } finally {
+    db.close();
+  }
+}
+
+function scopes(root: string, state: MemoryAccessState): Scope[] {
+  const policy = state.config.memorySharing;
+  if (policy?.enabled !== true) return [];
+  const policyHash = digest(stableJson(policy));
+  const result: Scope[] = [];
+  for (const attempt of state.attempts) {
+    if (
+      attempt.status !== "reserved" ||
+      !positive(attempt.run) ||
+      !positive(attempt.version) ||
+      !TASK.test(attempt.task)
+    )
+      continue;
+    const task = state.tasks.find((t) => t.id === attempt.task);
+    if (
+      !task ||
+      task.version !== attempt.version ||
+      task.route !== attempt.route.id ||
+      task.accepted !== undefined ||
+      task.cancelled ||
+      task.paused ||
+      state.attempts.some((a) => a.task === attempt.task && a.version === attempt.version && a.run > attempt.run)
+    )
+      continue;
+    const rule =
+      policy.readers && Object.hasOwn(policy.readers, attempt.task) ? policy.readers[attempt.task] : undefined;
+    const scopeHash = digest(
+      stableJson({
+        format: "allbots-memory-access-v1",
+        root,
+        run: attempt.run,
+        task: attempt.task,
+        version: attempt.version,
+        route: attempt.route.id,
+        policyHash,
+      }),
+    );
+    result.push({
+      run: attempt.run,
+      task: attempt.task,
+      version: attempt.version,
+      route: attempt.route.id,
+      hash: scopeHash,
+      allowed: new Set(rule?.tasks ?? []),
+      source: rule?.source === true,
+    });
+  }
+  return result;
+}
+function validName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    name.length > 0 &&
+    name.length <= 512 &&
+    !/[\x00-\x1f\x7f\\:%]/.test(name) &&
+    name.split("/").every((part) => part.length > 0 && part !== "." && part !== "..")
+  );
+}
+const onlyKeys = (value: Record<string, unknown>, fields: string[]) =>
+  Object.keys(value).every((key) => fields.includes(key));
+function requestFrom(value: unknown): Request | undefined {
+  if (!object(value) || typeof value.id !== "string" || !ID.test(value.id)) return;
+  if (value.kind === "snapshot") {
+    if (
+      !onlyKeys(value, ["id", "kind", "revision"]) ||
+      (value.revision !== undefined && (typeof value.revision !== "string" || !SHA.test(value.revision)))
+    )
+      return;
+    return { id: value.id, kind: value.kind, ...(value.revision !== undefined && { revision: value.revision }) };
+  }
+  if (value.kind !== "artifact" && value.kind !== "source") return;
+  if (
+    !onlyKeys(value, ["id", "kind", "targetTask", "run", "version", "name", "expectedSha256"]) ||
+    typeof value.targetTask !== "string" ||
+    !TASK.test(value.targetTask) ||
+    !positive(value.run) ||
+    !positive(value.version) ||
+    !validName(value.name) ||
+    (value.expectedSha256 !== undefined &&
+      (typeof value.expectedSha256 !== "string" || !SHA.test(value.expectedSha256)))
+  )
+    return;
+  return {
+    id: value.id,
+    kind: value.kind,
+    targetTask: value.targetTask,
+    run: value.run,
+    version: value.version,
+    name: value.name,
+    ...(value.expectedSha256 !== undefined && { expectedSha256: value.expectedSha256 }),
+  };
+}
+function targetStamp(state: MemoryAccessState, req: MemoryReadRequest): string | undefined {
+  const task = state.tasks.find((t) => t.id === req.targetTask);
+  const producer = state.attempts.find((a) => a.run === req.run && a.task === req.targetTask && a.status === "done");
+  if (
+    !task ||
+    task.version !== req.version ||
+    task.accepted === undefined ||
+    task.cancelled ||
+    !producer ||
+    state.approvals?.some((a) => a.task === req.targetTask && !a.decision)
+  )
+    return;
+  // Recheck the same accepted data and dependency identities after IO. A version number alone does not pin
+  // the accepted producer/bytes when an owner or another worker changes state concurrently.
+  return digest(
+    stableJson({
+      version: task.version,
+      acceptedRun: task.acceptedRun,
+      accepted: task.accepted,
+      producer: {
+        run: producer.run,
+        version: producer.version,
+        route: producer.route.id,
+        dependencyVersions: producer.dependencyVersions,
+      },
+      dependencies: (task.dependencies ?? []).map((id) => {
+        const dep = state.tasks.find((t) => t.id === id);
+        return {
+          id,
+          version: dep?.version,
+          acceptedRun: dep?.acceptedRun,
+          accepted: dep?.accepted,
+          cancelled: dep?.cancelled,
+        };
+      }),
+    }),
+  );
+}
+const failure = (status: number, state: string): Failure => ({ status, state });
+function callbackFailure(error: unknown): Failure {
+  const code = object(error) ? error.code : undefined;
+  switch (code) {
+    case "invalid-request":
+      return failure(400, "invalid-request");
+    case "secret":
+    case "unsafe-content":
+      return failure(403, "forbidden");
+    case "oversize":
+      return failure(413, "oversize");
+    case "not-found":
+      return failure(404, "not-found");
+    case "stale-version":
+    case "not-accepted":
+    case "unproven-origin":
+    case "stale-run":
+    case "source-changed":
+    case "hash-mismatch":
+      return failure(409, "stale-read");
+    default:
+      return failure(404, "unavailable");
+  }
+}
+class BodyError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
+}
+function body(req: IncomingMessage): Promise<unknown> {
+  const length = req.headers["content-length"];
+  if (typeof length === "string" && Number(length) > LIMIT) return Promise.reject(new BodyError(413, "oversize"));
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0,
+      ended = false;
+    req.on("data", (chunk: Buffer) => {
+      if (ended) return;
+      size += chunk.length;
+      if (size > LIMIT) {
+        ended = true;
+        reject(new BodyError(413, "oversize"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (ended) return;
+      ended = true;
+      try {
+        resolve(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))));
+      } catch {
+        reject(new BodyError(400, "invalid-request"));
+      }
+    });
+    req.on("error", () => {
+      if (!ended) {
+        ended = true;
+        reject(new BodyError(400, "invalid-request"));
+      }
+    });
+    req.on("aborted", () => {
+      if (!ended) {
+        ended = true;
+        reject(new BodyError(400, "invalid-request"));
+      }
+    });
+  });
+}
+function respond(res: ServerResponse, status: number, value: unknown) {
+  if (res.destroyed || res.headersSent) return;
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    connection: "close",
+  });
+  res.end(stableJson(value));
+}
+const outBody = (outcome: Outcome) =>
+  outcome.state === "ok" && "data" in outcome
+    ? { ok: true, data: outcome.data, sha256: outcome.sha256 }
+    : { ok: false, error: outcome.state };
+
+export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCallbacks) {
+  assert(callbacks.state().config.memorySharing?.enabled === true, "Shared memory access is not enabled by the owner");
+  const root = realpathSync(rootPath);
+  const secret = readKey(root);
+  const db = openAudit(root);
+  let url: string | undefined,
+    host: string | undefined,
+    closing = false,
+    closed = false;
+  const tokenFor = (scope: Scope) => createHmac("sha256", secret).update(scope.hash).digest("base64url");
+  function authenticate(token: string, state: MemoryAccessState) {
+    const candidate = Buffer.from(token, "base64url");
+    if (candidate.length !== 32 || candidate.toString("base64url") !== token) return;
+    let match: Scope | undefined;
+    for (const scope of scopes(root, state)) {
+      if (timingSafeEqual(candidate, Buffer.from(tokenFor(scope), "base64url"))) match = scope;
+    }
+    return match;
+  }
+  function containsGrant(text: string, state: MemoryAccessState) {
+    return scopes(root, state).some((scope) => text.includes(tokenFor(scope)));
+  }
+  const byId = db.prepare("SELECT * FROM reads WHERE readerRun=? AND idHash=?");
+  const count = db.prepare("SELECT COUNT(*) AS count FROM reads WHERE readerRun=?");
+  const insert = db.prepare(
+    "INSERT OR IGNORE INTO reads (readerRun,readerTask,readerVersion,readerRoute,idHash,scopeHash,requestHash,kind,targetTask,targetRun,targetVersion,targetName,requestedRevision,requestedSha256,resultRevision,resultSha256,resultBytes,responseSha256,state,status,at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+  );
+  const find = (run: number, idHash: string) => byId.get(run, idHash) as unknown as MemoryAuditRecord | undefined;
+  function record(scope: Scope, req: Request, idHash: string, requestHash: string, outcome: Outcome) {
+    const success = outcome.state === "ok" && "data" in outcome ? outcome : undefined;
+    insert.run(
+      scope.run,
+      scope.task,
+      scope.version,
+      scope.route,
+      idHash,
+      scope.hash,
+      requestHash,
+      req.kind,
+      req.kind === "snapshot" ? null : req.targetTask,
+      req.kind === "snapshot" ? null : req.run,
+      req.kind === "snapshot" ? null : req.version,
+      req.kind === "snapshot" ? null : req.name,
+      req.kind === "snapshot" ? (req.revision ?? null) : null,
+      req.kind === "snapshot" ? null : (req.expectedSha256 ?? null),
+      success?.revision ?? null,
+      success?.sha256 ?? null,
+      success?.bytes ?? null,
+      success?.responseSha256 ?? null,
+      outcome.state,
+      outcome.status,
+      new Date().toISOString(),
+    );
+    return find(scope.run, idHash)!;
+  }
+  async function fetchData(req: Request, original?: MemoryAuditRecord): Promise<Outcome> {
+    try {
+      if (req.kind === "snapshot") {
+        const asked = req.revision ?? original?.resultRevision ?? undefined;
+        const value = await callbacks.snapshot(asked);
+        if (value === undefined) return failure(404, "not-found");
+        if (
+          !object(value) ||
+          typeof value.revision !== "string" ||
+          !SHA.test(value.revision) ||
+          (asked !== undefined && value.revision !== asked)
+        )
+          return failure(409, "stale-read");
+        const json = stableJson(value);
+        if (bytes(json) > MAX_RESPONSE) return failure(413, "oversize");
+        return {
+          status: 200,
+          state: "ok",
+          data: JSON.parse(json),
+          sha256: digest(json),
+          bytes: bytes(json),
+          responseSha256: digest(json),
+          revision: value.revision,
+        };
+      }
+      const value = await callbacks.readEvidence(req);
+      if (value === undefined) return failure(404, "not-found");
+      if (
+        !object(value) ||
+        typeof value.text !== "string" ||
+        typeof value.sha256 !== "string" ||
+        !SHA.test(value.sha256) ||
+        value.task !== req.targetTask ||
+        value.run !== req.run ||
+        value.version !== req.version ||
+        value.name !== req.name ||
+        value.kind !== req.kind ||
+        !positive(value.producerVersion) ||
+        value.producerVersion > req.version ||
+        value.bytes !== bytes(value.text)
+      )
+        return failure(409, "stale-read");
+      if (value.bytes > MAX_EVIDENCE) return failure(413, "oversize");
+      if (
+        digest(value.text) !== value.sha256 ||
+        (req.expectedSha256 !== undefined && req.expectedSha256 !== value.sha256)
+      )
+        return failure(409, "stale-read");
+      const evidence: MemoryEvidence = {
+        text: value.text,
+        sha256: value.sha256,
+        bytes: value.bytes,
+        task: value.task,
+        run: value.run,
+        version: value.version,
+        producerVersion: value.producerVersion,
+        name: value.name,
+        kind: value.kind,
+      };
+      const json = stableJson(evidence);
+      if (bytes(json) > MAX_RESPONSE) return failure(413, "oversize");
+      return {
+        status: 200,
+        state: "ok",
+        data: evidence,
+        sha256: evidence.sha256,
+        bytes: evidence.bytes,
+        responseSha256: digest(json),
+      };
+    } catch (error) {
+      return callbackFailure(error);
+    }
+  }
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    if (closing) {
+      respond(res, 503, { ok: false, error: "closed" });
+      return;
+    }
+    if (req.socket.remoteAddress !== "127.0.0.1" || req.headers.host !== host || req.headers.origin !== undefined) {
+      respond(res, 403, { ok: false, error: "forbidden" });
+      return;
+    }
+    if (req.url !== "/read") {
+      respond(res, 404, { ok: false, error: "not-found" });
+      return;
+    }
+    if (req.method !== "POST") {
+      respond(res, 405, { ok: false, error: "method-not-allowed" });
+      return;
+    }
+    const authorization = req.headers.authorization;
+    const token =
+      typeof authorization === "string" && authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+    if (!TOKEN.test(token)) {
+      respond(res, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
+    const first = callbacks.state();
+    const scope = authenticate(token, first);
+    if (!scope) {
+      respond(res, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
+    if (
+      typeof req.headers["content-type"] !== "string" ||
+      !/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers["content-type"]) ||
+      req.headers["content-encoding"]
+    ) {
+      respond(res, 400, { ok: false, error: "invalid-request" });
+      return;
+    }
+    let value: unknown;
+    try {
+      value = await body(req);
+    } catch (error) {
+      const reason = error instanceof BodyError ? error : new BodyError(400, "invalid-request");
+      respond(res, reason.status, { ok: false, error: reason.code });
+      return;
+    }
+    if (closing) {
+      respond(res, 503, { ok: false, error: "closed" });
+      return;
+    }
+    const input = requestFrom(value);
+    if (!input) {
+      respond(res, 400, { ok: false, error: "invalid-request" });
+      return;
+    }
+    const state = callbacks.state();
+    const current = authenticate(token, state);
+    if (!current || current.hash !== scope.hash) {
+      respond(res, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
+    const normalized = stableJson(input);
+    if (containsGrant(normalized, state)) {
+      respond(res, 400, { ok: false, error: "invalid-request" });
+      return;
+    }
+    const idHash = digest(input.id),
+      requestHash = digest(normalized);
+    const original = find(scope.run, idHash);
+    if (original && (original.scopeHash !== scope.hash || original.requestHash !== requestHash)) {
+      respond(res, 409, { ok: false, error: "request-id-conflict" });
+      return;
+    }
+    if (original && original.state !== "ok") {
+      respond(res, original.status, { ok: false, error: original.state });
+      return;
+    }
+    if (!original && Number(count.get(scope.run)?.count ?? 0) >= MAX_REQUESTS) {
+      respond(res, 429, { ok: false, error: "request-limit" });
+      return;
+    }
+    let result: Outcome;
+    let target: string | undefined;
+    if (
+      input.kind !== "snapshot" &&
+      (!scope.allowed.has(input.targetTask) || (input.kind === "source" && !scope.source))
+    )
+      result = failure(403, "forbidden");
+    else if (input.kind !== "snapshot" && !(target = targetStamp(state, input))) result = failure(409, "stale-read");
+    else result = await fetchData(input, original);
+    // Never hand a response to a grant revoked while an evidence/snapshot callback was running.
+    if (closing) {
+      respond(res, 503, { ok: false, error: "closed" });
+      return;
+    }
+    const after = callbacks.state();
+    const still = authenticate(token, after);
+    if (!still || still.hash !== scope.hash) {
+      if (!original) record(scope, input, idHash, requestHash, failure(401, "unauthorized"));
+      respond(res, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
+    if (result.state === "ok" && "data" in result) {
+      if (input.kind !== "snapshot" && targetStamp(after, input) !== target) result = failure(409, "stale-read");
+      else if (containsGrant(stableJson(result.data), after)) result = failure(403, "forbidden");
+    }
+    const row = original ?? record(scope, input, idHash, requestHash, result);
+    // Another service instance may have committed this request while we were reading. The durable row wins.
+    if (row.scopeHash !== scope.hash || row.requestHash !== requestHash) {
+      respond(res, 409, { ok: false, error: "request-id-conflict" });
+      return;
+    }
+    if (row.state !== "ok") {
+      respond(res, row.status, { ok: false, error: row.state });
+      return;
+    }
+    if (
+      result.state !== "ok" ||
+      !("data" in result) ||
+      row.responseSha256 !== result.responseSha256 ||
+      row.resultSha256 !== result.sha256 ||
+      row.resultBytes !== result.bytes ||
+      row.resultRevision !== (result.revision ?? null)
+    ) {
+      respond(res, 409, { ok: false, error: "stale-read" });
+      return;
+    }
+    respond(res, result.status, outBody(result));
+  }
+  const server = createServer((req, res) => {
+    void handle(req, res).catch(() => respond(res, 500, { ok: false, error: "unavailable" }));
+  });
+  server.maxHeadersCount = 32;
+  server.headersTimeout = 5000;
+  server.requestTimeout = 10000;
+  server.setTimeout(30000, (socket) => socket.destroy());
+  server.maxRequestsPerSocket = 1;
+  const listening = new Promise<string>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen({ host: "127.0.0.1", port: 0, exclusive: true }, () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        reject(new Error("Memory loopback listener unavailable"));
+        return;
+      }
+      host = "127.0.0.1:" + address.port;
+      url = "http://" + host + "/read";
+      resolve(url);
+    });
+  });
+  // The caller must await ready() before issuing a grant.
+  let closePromise: Promise<void> | undefined;
+  return {
+    ready: () => listening,
+    grant(attempt: MemoryReaderAttempt): MemoryGrant | undefined {
+      if (!url || closing || attempt.status !== "reserved") return;
+      const scope = scopes(root, callbacks.state()).find(
+        (s) =>
+          s.run === attempt.run &&
+          s.task === attempt.task &&
+          s.version === attempt.version &&
+          s.route === attempt.route.id,
+      );
+      return scope && { url, token: tokenFor(scope), readerRun: scope.run };
+    },
+    audit: (limit = 200) => (closed ? readMemoryAudit(root, limit) : auditRows(db, limit)),
+    close(): Promise<void> {
+      if (closePromise) return closePromise;
+      closing = true;
+      closePromise = (async () => {
+        try {
+          await listening;
+        } catch {}
+        await new Promise<void>((resolve) => {
+          if (!server.listening) {
+            resolve();
+            return;
+          }
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+        db.close();
+        closed = true;
+      })();
+      return closePromise;
+    },
+  };
+}
