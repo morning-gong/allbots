@@ -5,8 +5,20 @@ import type { Attempt, Config, Task } from "./project.ts";
 import { captureSourceEvidence, sourceReviewFiles } from "./source-evidence.ts";
 import { verifyCodeValidation, renderValidationEvidence, type CodeValidationTarget } from "./code-validation.ts";
 
-type CurrentTask = Task & { version: number; accepted?: Record<string, string> };
-type SourceIdentity = { run: number; task: string; version: number; sha256: string };
+type CurrentTask = Task & {
+  version: number;
+  accepted?: Record<string, string>;
+  acceptedRun?: number;
+  cancelled?: boolean;
+};
+type SourceIdentity = {
+  run: number;
+  task: string;
+  version: number;
+  sha256: string;
+  dependencyVersions: Record<string, number>;
+  dependencyRuns: Record<string, number>;
+};
 export type CodeValidationPreparation = {
   target: CodeValidationTarget & { argv: string[] };
   sources: SourceIdentity[];
@@ -18,16 +30,76 @@ function requireThat(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
+export const codingTask = (config: Config, id: string) => config.workspace?.tasks.includes(id) === true;
+
+// A coding receipt derives from a particular checkout; the dependency vector also pins the successful
+// upstream coding run, not only its version number.
+export function codingDependencyRuns(config: Config, tasks: CurrentTask[], task: CurrentTask) {
+  return Object.fromEntries(
+    task.dependencies
+      .filter((id) => codingTask(config, id))
+      .map((id) => [id, tasks.find((t) => t.id === id)?.acceptedRun]),
+  );
+}
+
+const sameVector = (a: Record<string, number> | undefined, b: Record<string, number | undefined>) =>
+  !!a &&
+  Object.keys(a).length === Object.keys(b).length &&
+  Object.entries(b).every(([key, value]) => value !== undefined && Object.hasOwn(a, key) && a[key] === value);
+
+export function sameCodingDependencies(config: Config, tasks: CurrentTask[], task: CurrentTask, a: Attempt) {
+  return (
+    task.dependencies.every((id) => tasks.some((t) => t.id === id && !!t.accepted && !t.cancelled)) &&
+    sameVector(
+      a.dependencyVersions,
+      Object.fromEntries(task.dependencies.map((id) => [id, tasks.find((t) => t.id === id)?.version])),
+    ) &&
+    sameVector(a.dependencyRuns, codingDependencyRuns(config, tasks, task))
+  );
+}
+
+export function acceptedCodingAttempt(config: Config, tasks: CurrentTask[], attempts: Attempt[], task: CurrentTask) {
+  if (!codingTask(config, task.id) || !task.accepted || !task.acceptedRun || task.cancelled) return;
+  const matches = attempts.filter((a) => a.run === task.acceptedRun);
+  if (matches.length !== 1) return;
+  const a = matches[0];
+  if (
+    a.task !== task.id ||
+    a.version !== task.version ||
+    a.status !== "done" ||
+    a.result?.outcome !== "done" ||
+    a.launch !== "started" ||
+    !a.sourceSha256 ||
+    !/^[a-f0-9]{64}$/.test(a.sourceSha256) ||
+    attempts.some(
+      (other) => other.run !== a.run && other.task === a.task && other.version === a.version && !!other.sourceSha256,
+    ) ||
+    JSON.stringify(a.outputs) !== JSON.stringify(task.outputs) ||
+    Object.keys(task.accepted).length !== task.outputs.length ||
+    !task.outputs.every(
+      (o) => task.accepted![o.name] === a.artifact?.[o.name] && typeof task.accepted![o.name] === "string",
+    ) ||
+    !sameCodingDependencies(config, tasks, task, a)
+  )
+    return;
+  return a;
+}
+
 function capture(root: string, config: Config, tasks: CurrentTask[], attempts: Attempt[]) {
   requireThat(config.sourceReview && config.workspace, "Source review was not enabled by the owner");
   const sources = config.workspace.tasks.map((id) => {
     const task = tasks.find((t) => t.id === id);
     requireThat(task?.accepted, `Coding task ${id} has no current accepted work`);
-    const attempt = attempts.findLast(
-      (a) => a.task === id && a.version === task.version && a.result?.outcome === "done" && a.status === "done",
+    const attempt = acceptedCodingAttempt(config, tasks, attempts, task);
+    requireThat(
+      attempt,
+      "Coding task " + id + " needs a complete current-version worktree receipt bound to the accepted run",
     );
-    requireThat(attempt, `Coding task ${id} needs an actual current-version worktree attempt`);
     const evidence = captureSourceEvidence(root, config.workspace!, attempt);
+    requireThat(
+      evidence.sha256 === attempt.sourceSha256,
+      "Accepted source changed for coding task " + id + "; submit a new task revision",
+    );
     return { attempt, evidence };
   });
   const files = Object.assign(
@@ -52,6 +124,8 @@ function capture(root: string, config: Config, tasks: CurrentTask[], attempts: A
       task: attempt.task,
       version: attempt.version,
       sha256: evidence.sha256,
+      dependencyVersions: attempt.dependencyVersions,
+      dependencyRuns: attempt.dependencyRuns!,
     })),
   };
 }

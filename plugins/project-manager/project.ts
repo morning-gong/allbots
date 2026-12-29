@@ -19,9 +19,14 @@ import {
   bindCodeValidation,
   captureCodeInputs,
   codeReviewFiles,
+  codingTask,
+  codingDependencyRuns,
+  sameCodingDependencies,
+  acceptedCodingAttempt,
   type CodeValidationBinding,
   type CodeValidationPreparation,
 } from "./source-review.ts";
+import { captureSourceEvidence } from "./source-evidence.ts";
 
 export type Route = {
   id: string;
@@ -102,6 +107,8 @@ type Work = Task & {
   paused?: boolean;
   cancelled?: boolean;
   accepted?: Record<string, string>;
+  /** For coding tasks, all accepted outputs came from this single current-version checkout. */
+  acceptedRun?: number;
   reuse?: Record<string, string>;
   regenerateFrom?: Record<string, number>;
   retry?: Retry;
@@ -122,6 +129,10 @@ export type Attempt = {
   artifact?: Record<string, string>;
   retry?: Retry;
   dependencyVersions: Record<string, number>;
+  /** Coding dependencies bind their exact accepted attempts as well as requirement versions. */
+  dependencyRuns?: Record<string, number>;
+  /** Captured locally from this worktree when its full current-version receipt passed. */
+  sourceSha256?: string;
   goal: string;
   input: string;
   report?: string;
@@ -462,13 +473,14 @@ function revise(s: State, task: Work, patch: Revision) {
           !patch.regenerate?.includes(o.name) && passes(o, reusable[o.name]) ? [[o.name, reusable[o.name]]] : [],
         ),
       );
-      if (s.config.sourceReview && s.config.workspace?.tasks.includes(item.id)) delete item.reuse;
+      if (codingTask(s.config, item.id)) delete item.reuse;
     } else {
       delete item.reuse;
     }
     item.version++;
     item.versions.push({ version: item.version, goal: item.goal, outputs: item.outputs });
     delete item.accepted;
+    delete item.acceptedRun;
     delete item.problem;
     delete item.retry;
     for (const approval of s.approvals.filter((a) => a.task === item.id && !a.decision))
@@ -557,8 +569,26 @@ function upstreamSummary(s: State, task: Work) {
 
 function evaluate(s: State) {
   if (s.status === "planning" || (s.status === "blocked" && !s.tasks.every((t) => t.route))) return;
+  // Historic records without a bound coding run cannot silently be treated as current source. Invalidate
+  // those records and their dependents; changing a coding version always requires a new complete checkout.
+  for (const task of s.tasks.filter((t) => codingTask(s.config, t.id))) {
+    delete task.reuse;
+    if (task.accepted && !acceptedCodingAttempt(s.config, s.tasks, s.attempts, task)) {
+      for (const item of affected(s, task)) {
+        delete item.accepted;
+        delete item.acceptedRun;
+        delete item.reuse;
+      }
+      delete s.codeValidation;
+      delete s.review;
+      delete s.confirmed;
+      for (const a of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision))
+        a.decision = "superseded";
+    }
+  }
   for (const task of s.tasks) {
     if (
+      !codingTask(s.config, task.id) &&
       !task.accepted &&
       !task.cancelled &&
       !hold(s, task.id) &&
@@ -1404,6 +1434,7 @@ export class Project {
       const deps = s.tasks.filter((t) =>
         (task?.dependencies ?? (id === FINAL ? s.tasks.map((w) => w.id) : [])).includes(t.id),
       );
+      const coding = !!task && codingTask(s.config, id);
       const attempt: Attempt = {
         run: s.attempts.length + 1,
         task: id,
@@ -1412,8 +1443,16 @@ export class Project {
         status: "reserved",
         at: new Date().toISOString(),
         reason: task?.reason ?? "负责人指定的经理",
-        outputs: task?.outputs.filter((o) => !passes(o, task!.reuse?.[o.name])) ?? [],
+        outputs: (coding ? task!.outputs : task?.outputs.filter((o) => !passes(o, task!.reuse?.[o.name]))) ?? [],
         dependencyVersions: Object.fromEntries(deps.map((d) => [d.id, d.version])),
+        ...(coding && {
+          dependencyRuns: Object.fromEntries(
+            Object.entries(codingDependencyRuns(s.config, s.tasks, task!)).map(([key, value]) => {
+              requireThat(value !== undefined, "Coding dependency lacks accepted worktree");
+              return [key, value];
+            }),
+          ),
+        }),
         goal: task?.goal ?? s.config.goal,
         ...(codeFiles && { codeReviewBinding: s.codeValidation!.proofSha256 }),
         input: task
@@ -1422,8 +1461,10 @@ export class Project {
                 preserveFull: selected.use !== "command",
                 taskInput: task.input,
                 dependencies: Object.fromEntries(deps.map((d) => [d.id, d.accepted])),
-                reuse: task.reuse,
-                previous: s.attempts.findLast((a) => a.task === id && a.artifact)?.artifact,
+                ...(!coding && {
+                  reuse: task.reuse,
+                  previous: s.attempts.findLast((a) => a.task === id && a.artifact)?.artifact,
+                }),
                 upstream: deps.map((d) => upstreamSummary(s, d)),
                 plan: planSummary(s),
               }),
@@ -1851,6 +1892,43 @@ export class Project {
         const sameDependencies =
           Object.keys(a.dependencyVersions).length === new Set(task.dependencies).size &&
           task.dependencies.every((id) => s.tasks.find((t) => t.id === id)?.version === a.dependencyVersions[id]);
+        if (codingTask(s.config, task.id)) {
+          delete task.reuse;
+          // Obsolete receipts are accounted for, but cannot satisfy a changed source task or supply old partial outputs.
+          if (task.version === a.version) {
+            const complete =
+              a.launch === "started" &&
+              (!task.acceptedRun || task.acceptedRun === a.run) &&
+              body.blocked !== true &&
+              sameCodingDependencies(s.config, s.tasks, task, a) &&
+              JSON.stringify(a.outputs) === JSON.stringify(task.outputs) &&
+              task.outputs.every((o) => Object.hasOwn(valid, o.name));
+            if (complete) {
+              try {
+                a.sourceSha256 = captureSourceEvidence(this.root, s.config.workspace!, a).sha256;
+                task.accepted = valid;
+                task.acceptedRun = a.run;
+                for (const incident of s.incidents.filter((i) => i.task === task.id && i.status !== "resolved"))
+                  incident.status = "resolved";
+              } catch (error) {
+                const reason = "Coding source evidence could not be accepted: " + String(error).slice(0, 1000);
+                a.result = { ...a.result, outcome: "failed", error: reason };
+                a.report = reason;
+                this.failure(s, task.id, reason, a, payload);
+              }
+            } else
+              this.failure(
+                s,
+                task.id,
+                result.error ??
+                  "Coding task requires complete current-version outputs and one confirmed worktree attempt",
+                a,
+                payload,
+              );
+          }
+          evaluate(s);
+          return;
+        }
         if (sameDependencies) {
           const latest = Object.fromEntries(
             task.outputs.flatMap((o) =>
