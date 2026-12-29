@@ -17,6 +17,10 @@ export function summarize(state: State, root: string) {
     const same = latest?.version === version;
     const open = approvals.filter((item) => item.task === task);
     const dependencies = detail?.dependencies.filter((id) => !state.tasks.find((d) => d.id === id)?.accepted);
+    const failedDependencies = dependencies?.filter((id) => state.tasks.find((d) => d.id === id)?.problem);
+    const incident = state.incidents?.find(
+      (item) => item.task === task && (item.status === "open" || item.status === "triaging"),
+    );
     let receipt: { result?: unknown; receiptError?: string; receiptRetryAt?: number; launchedAt?: number } = {};
     if (latest?.status === "reserved") {
       try {
@@ -42,15 +46,17 @@ export function summarize(state: State, root: string) {
                   ? "approval"
                   : detail?.paused
                     ? "paused"
-                    : dependencies?.length
-                      ? "dependency"
-                      : detail?.accepted || (!detail && latest?.result?.outcome === "done" && !open.length)
-                        ? "passed"
-                        : detail?.problem
-                          ? "failed"
-                          : !detail?.route
-                            ? "planning"
-                            : "queued";
+                    : incident
+                      ? "triage"
+                      : dependencies?.length
+                        ? "dependency"
+                        : detail?.accepted || (!detail && latest?.result?.outcome === "done" && !open.length)
+                          ? "passed"
+                          : detail?.problem
+                            ? "failed"
+                            : !detail?.route
+                              ? "planning"
+                              : "queued";
     return {
       task,
       version,
@@ -60,7 +66,16 @@ export function summarize(state: State, root: string) {
       attempt: latest?.run,
       session: latest?.result?.session,
       lastProgressAt: latest?.finished ?? latest?.at,
-      detail: receipt.receiptError ?? (same || latest?.status !== "done" ? why : undefined) ?? detail?.problem,
+      detail:
+        receipt.receiptError ??
+        (same || latest?.status !== "done" ? why : undefined) ??
+        detail?.problem ??
+        incident?.error ??
+        (failedDependencies?.length
+          ? `等待上游失败任务：${failedDependencies.join("、")}`
+          : dependencies?.length
+            ? `等待依赖：${dependencies.join("、")}`
+            : undefined),
       nextCheckAt: receipt.receiptRetryAt ? new Date(receipt.receiptRetryAt).toISOString() : undefined,
       deadlineAt:
         receipt.launchedAt && latest
@@ -68,7 +83,15 @@ export function summarize(state: State, root: string) {
           : undefined,
     };
   });
-  return { status: state.status, manager: state.config.manager, waits, approvals, budget: state.budget };
+  return {
+    status: state.status,
+    manager: state.config.manager,
+    waits,
+    approvals,
+    budget: state.budget,
+    dispatch: state.dispatch,
+    incidents: state.incidents?.filter((item) => item.status !== "resolved") ?? [],
+  };
 }
 
 const labels: Record<string, string> = {
@@ -86,6 +109,7 @@ const labels: Record<string, string> = {
   failed: "未通过",
   planning: "等待经理规划",
   queued: "待派单",
+  triage: "等待经理处理故障",
 };
 const projectLabels: Record<string, string> = {
   planning: "规划中",
@@ -107,6 +131,7 @@ function cleanText(value: unknown, maxLength = 160) {
 function taskDisplayName(task: string) {
   if (task === "@plan") return "经理规划";
   if (task === "@review") return "经理最终复核";
+  if (task === "@triage") return "经理故障决策";
   if (task === "@accept") return "最终人工验收";
   if (task.startsWith("@ask:gmail:")) return "邮件提问回复";
   if (task.startsWith("@ask:")) return "经理答复";
