@@ -165,7 +165,9 @@ test("source evidence does not execute repository filters and rejects submodules
     assert.throws(() => readFileSync(marker), /ENOENT/);
     git(cwd, "update-index", "--add", "--cacheinfo", "160000," + f.base + ",module");
     assert.throws(() => captureSourceEvidence(f.root, f.workspace, f.attempt), /submodule/i);
+    // Rename first: Git marks .git hidden on Windows, where overwriting a hidden file with CREATE_ALWAYS fails.
     // A linked metadata replacement must fail instead of accepting another repository with similar files.
+    renameSync(join(cwd, ".git"), join(cwd, "dot-git-original"));
     writeFileSync(join(cwd, ".git"), "gitdir: " + join(f.repository, ".git") + "\n");
     assert.throws(() => captureSourceEvidence(f.root, f.workspace, f.attempt), /metadata|registered/);
   } finally {
