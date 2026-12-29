@@ -518,6 +518,12 @@ export async function planGoal(root: string, authorization: string) {
       hub: {
         async work({ capacity }) {
           if (!capacity || offered) return {};
+          const current = withIntakeLock(root, () => verified(root, authorization));
+          if (!bindingCurrent(root, current)) {
+            finish(root, authorization, { outcome: "failed" }, undefined);
+            settled = true;
+            return {};
+          }
           offered = true;
           return { job };
         },

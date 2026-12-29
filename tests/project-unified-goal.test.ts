@@ -67,6 +67,18 @@ test("same project and entry bridge four answers to one bounded automatic DAG an
     call("draft", "bridge", "owner");
     reject("goal-prepare", "bridge", envelope);
     fill("bridge");
+    const explicit = join(home, "explicit.json");
+    writeFileSync(
+      explicit,
+      JSON.stringify({
+        ...authorized,
+        entry: "owner",
+        goal: "deliver from four answers",
+        acceptance: "two checked files",
+        inputs: "",
+      }),
+    );
+    assert.equal(call("goal-prepare", "bridge", explicit).status, "awaiting-authorization");
     const original = call("goal-prepare", "bridge", envelope);
     assert.equal(original.status, "awaiting-authorization");
     assert.equal(original.entry, "owner");
@@ -75,6 +87,10 @@ test("same project and entry bridge four answers to one bounded automatic DAG an
     assert.equal(count(), 0);
     const mismatched = join(home, "wrong.json");
     writeFileSync(mismatched, JSON.stringify({ ...authorized, entry: "alternate" }));
+    reject("goal-prepare", "bridge", mismatched);
+    writeFileSync(mismatched, JSON.stringify({ ...authorized, goal: "invented owner goal" }));
+    reject("goal-prepare", "bridge", mismatched);
+    writeFileSync(mismatched, JSON.stringify({ ...authorized, acceptance: "invented acceptance" }));
     reject("goal-prepare", "bridge", mismatched);
     answer("bridge", "budget", "updated owner budget answer");
     reject("goal-plan", "bridge", original.authorization);
