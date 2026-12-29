@@ -58,7 +58,18 @@ export type MemoryReadRequest = {
   expectedSha256?: string;
 };
 export type MemorySnapshotRequest = { id: string; kind: "snapshot"; revision?: string };
-type Request = MemoryReadRequest | MemorySnapshotRequest;
+export type MemoryIndexRequest = { id: string; kind: "index"; targetTask: string; version: number };
+type Request = MemoryReadRequest | MemorySnapshotRequest | MemoryIndexRequest;
+export type MemoryEvidenceDescriptor = {
+  kind: "artifact" | "source";
+  task: string;
+  run: number;
+  version: number;
+  producerVersion: number;
+  name: string;
+  sha256?: string;
+  bytes?: number;
+};
 export type MemoryEvidence = {
   text: string;
   sha256: string;
@@ -74,6 +85,11 @@ export type MemoryAccessCallbacks = {
   state: () => MemoryAccessState;
   snapshot: (revision?: string) => unknown | Promise<unknown>;
   readEvidence: (request: MemoryReadRequest) => MemoryEvidence | undefined | Promise<MemoryEvidence | undefined>;
+  readIndex?: (request: {
+    targetTask: string;
+    version: number;
+    includeSource: boolean;
+  }) => readonly MemoryEvidenceDescriptor[] | undefined | Promise<readonly MemoryEvidenceDescriptor[] | undefined>;
 };
 export type MemoryGrant = { url: string; token: string; readerRun: number };
 export type MemoryAuditRecord = {
@@ -104,6 +120,7 @@ type Scope = {
   task: string;
   version: number;
   route: string;
+  routeHash: string;
   hash: string;
   allowed: Set<string>;
   source: boolean;
@@ -223,6 +240,9 @@ function scopes(root: string, state: MemoryAccessState): Scope[] {
       continue;
     const rule =
       policy.readers && Object.hasOwn(policy.readers, attempt.task) ? policy.readers[attempt.task] : undefined;
+    const routeHash = digest(stableJson(attempt.route));
+    const allowed =
+      Array.isArray(rule?.tasks) && rule.tasks.every((id) => typeof id === "string" && TASK.test(id)) ? rule.tasks : [];
     const scopeHash = digest(
       stableJson({
         format: "allbots-memory-access-v1",
@@ -231,6 +251,7 @@ function scopes(root: string, state: MemoryAccessState): Scope[] {
         task: attempt.task,
         version: attempt.version,
         route: attempt.route.id,
+        routeHash,
         policyHash,
       }),
     );
@@ -239,8 +260,9 @@ function scopes(root: string, state: MemoryAccessState): Scope[] {
       task: attempt.task,
       version: attempt.version,
       route: attempt.route.id,
+      routeHash,
       hash: scopeHash,
-      allowed: new Set(rule?.tasks ?? []),
+      allowed: new Set(allowed),
       source: rule?.source === true,
     });
   }
@@ -249,10 +271,19 @@ function scopes(root: string, state: MemoryAccessState): Scope[] {
 function validName(name: unknown): name is string {
   return (
     typeof name === "string" &&
+    name.isWellFormed() &&
     name.length > 0 &&
     name.length <= 512 &&
     !/[\x00-\x1f\x7f\\:%]/.test(name) &&
     name.split("/").every((part) => part.length > 0 && part !== "." && part !== "..")
+  );
+}
+function logicalName(kind: "artifact" | "source", run: number, name: unknown): name is string {
+  return (
+    validName(name) &&
+    (kind === "artifact"
+      ? /^[a-z0-9][a-z0-9_.-]{0,79}$/i.test(name)
+      : new RegExp("^@source/run-" + run + "(?:/change-[1-9][0-9]{0,3})?$").test(name))
   );
 }
 const onlyKeys = (value: Record<string, unknown>, fields: string[]) =>
@@ -267,6 +298,16 @@ function requestFrom(value: unknown): Request | undefined {
       return;
     return { id: value.id, kind: value.kind, ...(value.revision !== undefined && { revision: value.revision }) };
   }
+  if (value.kind === "index") {
+    if (
+      !onlyKeys(value, ["id", "kind", "targetTask", "version"]) ||
+      typeof value.targetTask !== "string" ||
+      !TASK.test(value.targetTask) ||
+      !positive(value.version)
+    )
+      return;
+    return { id: value.id, kind: "index", targetTask: value.targetTask, version: value.version };
+  }
   if (value.kind !== "artifact" && value.kind !== "source") return;
   if (
     !onlyKeys(value, ["id", "kind", "targetTask", "run", "version", "name", "expectedSha256"]) ||
@@ -274,7 +315,7 @@ function requestFrom(value: unknown): Request | undefined {
     !TASK.test(value.targetTask) ||
     !positive(value.run) ||
     !positive(value.version) ||
-    !validName(value.name) ||
+    !logicalName(value.kind, value.run, value.name) ||
     (value.expectedSha256 !== undefined &&
       (typeof value.expectedSha256 !== "string" || !SHA.test(value.expectedSha256)))
   )
@@ -289,15 +330,17 @@ function requestFrom(value: unknown): Request | undefined {
     ...(value.expectedSha256 !== undefined && { expectedSha256: value.expectedSha256 }),
   };
 }
-function targetStamp(state: MemoryAccessState, req: MemoryReadRequest): string | undefined {
+function targetStamp(state: MemoryAccessState, req: MemoryReadRequest | MemoryIndexRequest): string | undefined {
   const task = state.tasks.find((t) => t.id === req.targetTask);
-  const producer = state.attempts.find((a) => a.run === req.run && a.task === req.targetTask && a.status === "done");
+  const producers = state.attempts.filter(
+    (a) => (req.kind === "index" || a.run === req.run) && a.task === req.targetTask && a.status === "done",
+  );
   if (
     !task ||
     task.version !== req.version ||
     task.accepted === undefined ||
     task.cancelled ||
-    !producer ||
+    !producers.length ||
     state.approvals?.some((a) => a.task === req.targetTask && !a.decision)
   )
     return;
@@ -308,12 +351,12 @@ function targetStamp(state: MemoryAccessState, req: MemoryReadRequest): string |
       version: task.version,
       acceptedRun: task.acceptedRun,
       accepted: task.accepted,
-      producer: {
+      producers: producers.map((producer) => ({
         run: producer.run,
         version: producer.version,
         route: producer.route.id,
         dependencyVersions: producer.dependencyVersions,
-      },
+      })),
       dependencies: (task.dependencies ?? []).map((id) => {
         const dep = state.tasks.find((t) => t.id === id);
         return {
@@ -440,11 +483,12 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
   const byId = db.prepare("SELECT * FROM reads WHERE readerRun=? AND idHash=?");
   const count = db.prepare("SELECT COUNT(*) AS count FROM reads WHERE readerRun=?");
   const insert = db.prepare(
-    "INSERT OR IGNORE INTO reads (readerRun,readerTask,readerVersion,readerRoute,idHash,scopeHash,requestHash,kind,targetTask,targetRun,targetVersion,targetName,requestedRevision,requestedSha256,resultRevision,resultSha256,resultBytes,responseSha256,state,status,at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    "INSERT OR IGNORE INTO reads (readerRun,readerTask,readerVersion,readerRoute,idHash,scopeHash,requestHash,kind,targetTask,targetRun,targetVersion,targetName,requestedRevision,requestedSha256,resultRevision,resultSha256,resultBytes,responseSha256,state,status,at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM reads WHERE readerRun=?) < ?",
   );
   const find = (run: number, idHash: string) => byId.get(run, idHash) as unknown as MemoryAuditRecord | undefined;
   function record(scope: Scope, req: Request, idHash: string, requestHash: string, outcome: Outcome) {
     const success = outcome.state === "ok" && "data" in outcome ? outcome : undefined;
+    const named = req.kind === "artifact" || req.kind === "source";
     insert.run(
       scope.run,
       scope.task,
@@ -455,11 +499,11 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       requestHash,
       req.kind,
       req.kind === "snapshot" ? null : req.targetTask,
-      req.kind === "snapshot" ? null : req.run,
+      named ? req.run : null,
       req.kind === "snapshot" ? null : req.version,
-      req.kind === "snapshot" ? null : req.name,
+      named ? req.name : null,
       req.kind === "snapshot" ? (req.revision ?? null) : null,
-      req.kind === "snapshot" ? null : (req.expectedSha256 ?? null),
+      named ? (req.expectedSha256 ?? null) : null,
       success?.revision ?? null,
       success?.sha256 ?? null,
       success?.bytes ?? null,
@@ -467,10 +511,17 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       outcome.state,
       outcome.status,
       new Date().toISOString(),
+      scope.run,
+      MAX_REQUESTS,
     );
-    return find(scope.run, idHash)!;
+    return find(scope.run, idHash);
   }
-  async function fetchData(req: Request, original?: MemoryAuditRecord): Promise<Outcome> {
+  async function fetchData(
+    req: Request,
+    state: MemoryAccessState,
+    includeSource: boolean,
+    original?: MemoryAuditRecord,
+  ): Promise<Outcome> {
     try {
       if (req.kind === "snapshot") {
         const asked = req.revision ?? original?.resultRevision ?? undefined;
@@ -495,11 +546,75 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
           revision: value.revision,
         };
       }
+      if (req.kind === "index") {
+        if (!callbacks.readIndex) return failure(404, "unavailable");
+        const found = await callbacks.readIndex({ targetTask: req.targetTask, version: req.version, includeSource });
+        if (!Array.isArray(found)) return failure(404, "unavailable");
+        if (found.length > 512) return failure(413, "oversize");
+        const entries = new Map<string, MemoryEvidenceDescriptor>();
+        for (const item of found) {
+          if (
+            !object(item) ||
+            (item.kind !== "artifact" && item.kind !== "source") ||
+            (item.kind === "source" && !includeSource) ||
+            item.task !== req.targetTask ||
+            item.version !== req.version ||
+            !positive(item.run) ||
+            !positive(item.producerVersion) ||
+            item.producerVersion > req.version ||
+            typeof item.sha256 !== "string" ||
+            !SHA.test(item.sha256) ||
+            typeof item.bytes !== "number" ||
+            !Number.isSafeInteger(item.bytes) ||
+            item.bytes < 0 ||
+            item.bytes > MAX_EVIDENCE ||
+            !validName(item.name)
+          )
+            continue;
+          if (!logicalName(item.kind, item.run, item.name)) continue;
+          if (
+            !state.attempts.some(
+              (a) =>
+                a.run === item.run &&
+                a.task === req.targetTask &&
+                a.version === item.producerVersion &&
+                a.status === "done",
+            )
+          )
+            continue;
+          const entry: MemoryEvidenceDescriptor = {
+            kind: item.kind,
+            task: req.targetTask,
+            run: item.run,
+            version: req.version,
+            producerVersion: item.producerVersion,
+            name: item.name,
+            sha256: item.sha256,
+            bytes: item.bytes,
+          };
+          const key = stableJson([entry.kind, entry.run, entry.name]);
+          const previous = entries.get(key);
+          if (previous && stableJson(previous) !== stableJson(entry)) return failure(409, "stale-read");
+          entries.set(key, entry);
+        }
+        const data = [...entries.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, entry]) => entry);
+        const json = stableJson(data);
+        if (bytes(json) > MAX_RESPONSE) return failure(413, "oversize");
+        return {
+          status: 200,
+          state: "ok",
+          data,
+          sha256: digest(json),
+          bytes: bytes(json),
+          responseSha256: digest(json),
+        };
+      }
       const value = await callbacks.readEvidence(req);
       if (value === undefined) return failure(404, "not-found");
       if (
         !object(value) ||
         typeof value.text !== "string" ||
+        !value.text.isWellFormed() ||
         typeof value.sha256 !== "string" ||
         !SHA.test(value.sha256) ||
         value.task !== req.targetTask ||
@@ -632,7 +747,7 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     )
       result = failure(403, "forbidden");
     else if (input.kind !== "snapshot" && !(target = targetStamp(state, input))) result = failure(409, "stale-read");
-    else result = await fetchData(input, original);
+    else result = await fetchData(input, state, scope.source, original);
     // Never hand a response to a grant revoked while an evidence/snapshot callback was running.
     if (closing) {
       respond(res, 503, { ok: false, error: "closed" });
@@ -650,6 +765,10 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       else if (containsGrant(stableJson(result.data), after)) result = failure(403, "forbidden");
     }
     const row = original ?? record(scope, input, idHash, requestHash, result);
+    if (!row) {
+      respond(res, 429, { ok: false, error: "request-limit" });
+      return;
+    }
     // Another service instance may have committed this request while we were reading. The durable row wins.
     if (row.scopeHash !== scope.hash || row.requestHash !== requestHash) {
       respond(res, 409, { ok: false, error: "request-id-conflict" });
@@ -676,6 +795,7 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     void handle(req, res).catch(() => respond(res, 500, { ok: false, error: "unavailable" }));
   });
   server.maxHeadersCount = 32;
+  server.maxConnections = 32;
   server.headersTimeout = 5000;
   server.requestTimeout = 10000;
   server.setTimeout(30000, (socket) => socket.destroy());
@@ -704,7 +824,8 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
           s.run === attempt.run &&
           s.task === attempt.task &&
           s.version === attempt.version &&
-          s.route === attempt.route.id,
+          s.route === attempt.route.id &&
+          s.routeHash === digest(stableJson(attempt.route)),
       );
       return scope && { url, token: tokenFor(scope), readerRun: scope.run };
     },

@@ -122,7 +122,8 @@ test("only permitted source slices are returned, authenticated replay is idempot
     assert.equal(shared.headers.get("access-control-allow-origin"), null);
     assert.equal((await post(url, summary.token, request("denied"))).status, 403);
     assert.equal(
-      (await post(url, reader.token, request("source-denied", { kind: "source", name: "src/file.ts" }))).status,
+      (await post(url, reader.token, request("source-denied", { kind: "source", name: "@source/run-1/change-1" })))
+        .status,
       403,
     );
 
@@ -135,6 +136,9 @@ test("only permitted source slices are returned, authenticated replay is idempot
     assert.equal((await post(url, reader.token, request("one", { name: "different.txt" }))).status, 409);
     f.setText("altered");
     assert.equal((await post(url, reader.token, body)).status, 409);
+    f.setText(reader.token);
+    assert.equal((await post(url, reader.token, request("leaking-evidence"))).status, 403);
+    f.setText("altered");
     assert.equal(
       (await post(url, reader.token, request("wrong-hash", { expectedSha256: hash("original") }))).status,
       409,
@@ -180,7 +184,7 @@ test("a still-authorized reader cannot receive a slice whose accepted source cha
   try {
     const url = await service.ready(),
       token = service.grant(f.state.attempts[1])!.token;
-    const selected = request("source", { kind: "source", name: "src/facts.ts" });
+    const selected = request("source", { kind: "source", name: "@source/run-1/change-2" });
     assert.equal((await post(url, token, selected)).status, 200);
     wait = true;
     const pending = post(url, token, request("during-change"));
@@ -230,11 +234,13 @@ test("grants follow current active task, route, version and policy; in-flight re
     task.route = "new-route";
     assert.equal((await post(url, token, { id: "route", kind: "snapshot" })).status, 401);
     task.route = "route-r";
+    Object.assign(attempt.route, { model: "alternate-model" });
+    assert.equal((await post(url, token, { id: "route-config", kind: "snapshot" })).status, 401);
     f.state.config.memorySharing!.readers!.reader.source = true;
     assert.equal((await post(url, token, { id: "policy", kind: "snapshot" })).status, 401);
     const updated = service.grant(attempt)!.token;
     assert.notEqual(updated, token);
-    const pending = post(url, updated, request("race", { kind: "source", name: "src/facts.ts" }));
+    const pending = post(url, updated, request("race", { kind: "source", name: "@source/run-1/change-2" }));
     await seen;
     task.cancelled = true;
     release();
@@ -262,6 +268,9 @@ test("HTTP accepts only bounded authenticated structured reads, rejects traversa
   try {
     const url = await service.ready(),
       token = service.grant(f.state.attempts[1])!.token;
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const alias = token.slice(0, -1) + alphabet[alphabet.indexOf(token.at(-1)!) ^ 1];
+    assert.equal((await post(url, alias, { id: "alias", kind: "snapshot" })).status, 401);
     for (const body of [
       { ...request("extra"), absolutePath: "/tmp/secret" },
       request("escape", { name: "../secret.txt" }),
@@ -288,6 +297,69 @@ test("HTTP accepts only bounded authenticated structured reads, rejects traversa
     assert.equal(origin.status, 403);
     assert.equal(f.reads(), 0);
     assert.ok(!JSON.stringify(service.audit()).includes(token));
+  } finally {
+    await service.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test("index exposes only current proven logical descriptors for authorized targets and source permission", async () => {
+  const f = fixture();
+  const descriptor = { task: "writer", run: 1, version: 1, producerVersion: 1, sha256: hash("original"), bytes: 8 };
+  let changed = false;
+  const include: boolean[] = [];
+  const service = createMemoryAccess(f.root, {
+    ...f.callbacks,
+    readIndex: (req) => {
+      include.push(req.includeSource);
+      return [
+        {
+          ...descriptor,
+          kind: "artifact" as const,
+          name: "one.txt",
+          ...(changed && { sha256: hash("else") }),
+          text: "not descriptor data",
+        },
+        { ...descriptor, kind: "source" as const, name: "@source/run-1/change-2", text: "source text must not leak" },
+        { ...descriptor, kind: "source" as const, name: "src/private-file.ts" },
+        { ...descriptor, kind: "source" as const, name: "@source/run-1", sha256: undefined, bytes: undefined },
+        { ...descriptor, kind: "artifact" as const, name: "../private.txt" },
+        { ...descriptor, kind: "artifact" as const, name: "other-task.txt", task: "other" },
+      ];
+    },
+  });
+  try {
+    const url = await service.ready(),
+      reader = f.state.attempts[1],
+      token = service.grant(reader)!.token,
+      summary = service.grant(f.state.attempts[2])!.token;
+    const body = { id: "index-read", kind: "index", targetTask: "writer", version: 1 };
+    const first = await post(url, token, body);
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.value.data, [{ ...descriptor, kind: "artifact", name: "one.txt" }]);
+    assert.deepEqual(include, [false]);
+    assert.equal((await post(url, summary, { ...body, id: "not-permitted" })).status, 403);
+    assert.equal((await post(url, token, { ...body, id: "stale-v", version: 2 })).status, 409);
+    assert.equal((await post(url, token, { ...body, id: "path", name: "../secret" })).status, 400);
+    assert.deepEqual((await post(url, token, body)).value, first.value);
+    changed = true;
+    assert.equal((await post(url, token, body)).status, 409);
+    assert.equal(service.audit().filter((row) => row.kind === "index" && row.state === "ok").length, 1);
+    changed = false;
+    f.state.config.memorySharing!.readers!.reader.source = true;
+    const updated = service.grant(reader)!.token;
+    const both = await post(url, updated, { ...body, id: "source-index" });
+    assert.equal(both.status, 200);
+    assert.ok(include.at(-1));
+    assert.deepEqual(both.value.data, [
+      { ...descriptor, kind: "artifact", name: "one.txt" },
+      { ...descriptor, kind: "source", name: "@source/run-1/change-2" },
+    ]);
+    assert.ok(
+      !JSON.stringify(both.value).includes("private-file") && !JSON.stringify(both.value).includes("source text"),
+    );
+    const row = service.audit().find((item) => item.kind === "index" && item.state === "ok")!;
+    assert.deepEqual([row.targetTask, row.targetVersion, row.targetRun, row.targetName], ["writer", 1, null, null]);
   } finally {
     await service.close();
     await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
