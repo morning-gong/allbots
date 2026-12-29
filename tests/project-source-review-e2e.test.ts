@@ -32,7 +32,10 @@ const original = "BASE LEFT\n" + middle + "BASE RIGHT\n";
 const sourceFor = (id: string) =>
   id === "left" ? original.replace("BASE LEFT", token.left) : original.replace("BASE RIGHT", token.right);
 const combined = original.replace("BASE LEFT", token.left).replace("BASE RIGHT", token.right);
-const receipt = (id: string) => id + " text-only handoff; inspect the real source instead";
+// Keep receipts below the per-leaf staging threshold but above the transport's aggregate inline threshold.
+// The independent reviewer must follow paged JSON Pointer manifests rather than rely on a single inline object.
+const receipt = (id: string) =>
+  id + " text-only handoff; inspect the real source instead\n" + "offline review detail\n".repeat(300);
 
 function fakeApp(area: string) {
   const script = join(area, "fake-source-review.mjs");
@@ -187,7 +190,7 @@ test("sourceReview gates final reviewer on real owner validation, supplies full 
         input: "",
         dependencies: [],
         allowedRoutes: ["editor"],
-        outputs: [{ name: id + ".txt", equals: receipt(id) }],
+        outputs: [{ name: id + ".txt", contains: [id + " text-only handoff; inspect the real source instead"] }],
       })),
     };
     project.create(config, owner);
