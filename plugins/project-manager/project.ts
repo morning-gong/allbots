@@ -1851,8 +1851,22 @@ export class Project {
         (task?.dependencies ?? (id === FINAL ? s.tasks.map((w) => w.id) : [])).includes(t.id),
       );
       const coding = !!task && codingTask(s.config, id);
+      const nextRun = s.attempts.length + 1;
+      const queuedSuggestions = task
+        ? currentSuggestions(s, task.id, task.version).filter(
+            (i) => i.targetRun === undefined || i.targetRun === nextRun,
+          )
+        : [];
+      // A user reference is scoped to the original active attempt, or (when it arrived before a dispatch) the
+      // one next safe attempt. Do not silently replay another run's private suggestion into a retry.
+      const deliverSuggestions =
+        selected.use === "command" &&
+        queuedSuggestions.reduce((n, i) => n + Buffer.byteLength(i.request.text), 0) > 1600
+          ? []
+          : queuedSuggestions;
+      for (const i of deliverSuggestions) i.targetRun = nextRun;
       const attempt: Attempt = {
-        run: s.attempts.length + 1,
+        run: nextRun,
         task: id,
         version,
         route: selected,
@@ -1884,13 +1898,17 @@ export class Project {
                 upstream: deps.map((d) => upstreamSummary(s, d)),
                 plan: planSummary(s),
               }) as Record<string, unknown>),
-              ...(currentSuggestions(s, task.id, task.version).length && {
-                ownerSuggestions: currentSuggestions(s, task.id, task.version).map((i) => ({
+              ...(deliverSuggestions.length && {
+                ownerSuggestions: deliverSuggestions.map((i) => ({
                   id: i.key,
                   text: i.request.text,
                   submittedAt: i.receivedAt,
                   note: "Authorized reference; does not change the task contract. Await a confirmed new version for altered requirements.",
                 })),
+              }),
+              ...(queuedSuggestions.length > deliverSuggestions.length && {
+                ownerSuggestionsUnavailable:
+                  "The command route lacks complete transport for these owner suggestions; ask the manager for a new approved contract rather than inferring them.",
               }),
             })
           : id === FINAL
