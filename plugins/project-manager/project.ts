@@ -36,6 +36,7 @@ import {
   type RoutingDecision,
 } from "./model-routing.ts";
 import { evidenceIndex } from "./memory-evidence.ts";
+import { validateMemoryClaims, type MemoryClaim } from "./memory-claims.ts";
 import {
   captureIdeaBasis,
   dynamicIdeaLimit,
@@ -180,6 +181,8 @@ export type Attempt = {
   finished?: string;
   result?: Result;
   artifact?: Record<string, string>;
+  /** Owner-opted literal excerpts only, checked against that invocation's accepted artifact bytes. */
+  memoryClaims?: MemoryClaim[];
   retry?: Retry;
   dependencyVersions: Record<string, number>;
   /** Coding dependencies bind their exact accepted attempts as well as requirement versions. */
@@ -1315,6 +1318,16 @@ export class Project {
     requireThat(this.read().config.memorySharing?.enabled, "Project memory sharing is not enabled by the owner");
     const snapshot = readProjectMemory(this.db, revision);
     requireThat(snapshot, "Requested project memory snapshot is not available");
+    return snapshot;
+  }
+  sharedMemory(revision?: string) {
+    const snapshot = this.memory(revision);
+    // Historical content-addressed snapshots cannot be silently redacted under their original identity.
+    // Enforce the current owner sharing authority independently of the owner's private history inspection.
+    requireThat(
+      this.read().config.memorySharing?.summaries === true || !snapshot.takeaways?.length,
+      "Current owner policy does not authorize historical memory excerpts",
+    );
     return snapshot;
   }
   memoryHistory() {
@@ -3049,6 +3062,10 @@ export class Project {
                 a.sourceSha256 = captureSourceEvidence(this.root, s.config.workspace!, a).sha256;
                 task.accepted = valid;
                 task.acceptedRun = a.run;
+                if (s.config.memorySharing?.summaries) {
+                  const claims = validateMemoryClaims(body.memorySummary, valid);
+                  if (claims.length) a.memoryClaims = claims;
+                }
                 for (const incident of s.incidents.filter((i) => i.task === task.id && i.status !== "resolved"))
                   incident.status = "resolved";
               } catch (error) {
@@ -3079,6 +3096,10 @@ export class Project {
             ),
           );
           task.reuse = { ...latest, ...task.reuse };
+          if (s.config.memorySharing?.summaries) {
+            const claims = validateMemoryClaims(body.memorySummary, latest);
+            if (claims.length) a.memoryClaims = claims;
+          }
         }
         if (task.version === a.version) {
           if (sameDependencies && a.outputs.every((o) => Object.hasOwn(valid, o.name))) {

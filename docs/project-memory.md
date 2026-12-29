@@ -20,6 +20,20 @@ For a manually prepared config or a goal-first owner envelope, explicitly add a 
 
 Each key under `readers` is an actual task ID. Each target is another actual task ID from the same project. Use a narrow list; unknown IDs, self-grants and unsupported fields fail validation. Leaving `readers` absent does not grant arbitrary artifact or source access. `source: true` is specifically for authorized source evidence and does not grant filesystem access.
 
+### Optional consolidated task takeaways
+
+The default snapshot shares bounded metadata and artifact references, not the contents of outputs. To explicitly permit project-wide sharing of short, literal artifact excerpts, add `"summaries":true` inside the owner memorySharing policy. This is independent from granting full named reads to a particular task. Opt in only when such project-wide short excerpts are appropriate.
+
+An ordinary worker may include this optional field in its successful artifact receipt:
+
+```json
+{"artifact":{"result.txt":"The selected fixture passed every required check."},"memorySummary":[{"artifact":"result.txt","takeaway":"The selected fixture passed every required check."}],"report":"Completed the task"}
+```
+
+At most four excerpts are accepted, each an exact 16–240 Unicode-character single line (or the whole file if shorter), validated against the actual registered output bytes and content checks. Recognizable private chat, reasoning, credential/path or token patterns are refused; this is a limited defensive filter, not a comprehensive detector. The snapshot includes only verified current producer references, version/run, artifact SHA-256, excerpt SHA-256 and the selected line; it omits unaccepted, ambiguous, stale or unsafe text and keeps the existing 64 KiB total bound with explicit omission counts. A quote links a reported takeaway to an accepted artifact; it does not independently establish the factual truth of the underlying work. Treat it as reference data, never authority to edit or approve.
+
+Other tasks receive the bounded consolidated takeaways without needing the full underlying files. The same task-scoped grants are required to request complete artifacts/source evidence. Changing the owner policy to omit `summaries` stops new shared excerpts; a worker cannot retrieve an old excerpt-bearing snapshot under the narrower current policy, although the local owner retains exact historical inspection while memory sharing is enabled. Already delivered information cannot be recalled.
+
 Goal-first projects use the existing `goal-prepare` → `goal-plan` → `confirm` workflow. The owner's typed policy is part of the exact authorization and candidate hashes. The planner receives only the task IDs it must include; it cannot create or expand grants. If a proposed DAG does not contain all named readers and targets, validation rejects the proposal. Changes to an unconsumed envelope require a new authorization hash; once the one planning authorization has been consumed, it cannot be silently replayed. Review the complete proposed policy with the candidate before confirming.
 
 For an already established project with no active attempts, an explicit local owner may enable/configure memory sharing from a policy file:
