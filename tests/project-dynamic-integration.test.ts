@@ -505,3 +505,42 @@ test("direct triage never overlaps a still-running dynamic manager advice turn",
     },
   );
 });
+
+test("a complete-config-ineligible auto-add settles its authentic manager receipt without retrying or mutating the graph", () => {
+  withProject(
+    (f) => {
+      let p = f.project;
+      const initial = p.state().tasks.length;
+      assert.equal(initial, 128);
+      const key = submit(p, request("memory-limit"));
+      const manager = claim(p, key);
+      const reply = addition("overflow");
+      // The proposal is valid under the pure task schema, has sufficient budget, and is within the automatic
+      // owner policy; but appending task 129 violates the complete config's shared-memory task ceiling.
+      p.receive(manager.run, { outcome: "done" }, reply, "started");
+      assert.equal(idea(p, key).status, "failed");
+      assert.equal(p.state().attempts.find((a) => a.run === manager.run)?.status, "done");
+      assert.equal(p.state().tasks.length, initial);
+      assert.equal(
+        p.state().tasks.some((t) => t.id === "overflow"),
+        false,
+      );
+      assert.equal(p.state().budget.m.spent, 2);
+      assert.equal(p.state().budget.m.reserved, 0);
+      p = f.restart();
+      p.receive(manager.run, { outcome: "done" }, reply, "started");
+      assert.equal(p.state().attempts.filter((a) => a.task === key).length, 1);
+      assert.equal(p.state().budget.m.spent, 2);
+      assert.equal(idea(p, key).status, "failed");
+      const ordinary = claim(p, "task-0");
+      finish(p, ordinary);
+      assert.equal(work(p, "task-0").accepted?.["task-0.txt"], "original-task-0");
+    },
+    {
+      memorySharing: { enabled: true },
+      dynamicIntent: autoPolicy,
+      tasks: Array.from({ length: 128 }, (_, i) => task("task-" + i)),
+      pools: { m: 12, e: 300 },
+    },
+  );
+});
