@@ -1230,11 +1230,45 @@ export class Project {
     });
   }
   private applyTriage(s: State, attempt: Attempt, body: Record<string, unknown>, result: Result) {
-    const pending = s.incidents.filter((item) => item.status === "triaging");
-    const task = s.tasks.find((item) => item.id === body.task);
+    const packet: unknown = JSON.parse(attempt.input);
+    const supplied = object(packet) && Array.isArray(packet.incidents) ? packet.incidents : undefined;
+    // Only one project-triage turn may be in flight. Its claimed incidents were marked triaging; new incidents
+    // remain open. If compaction lost the structured list, no manager-proposed action is authorized, but the batch
+    // still needs an actionable human fallback instead of staying triaging forever.
+    const pending = s.incidents.filter(
+      (item) =>
+        item.status === "triaging" &&
+        (!supplied ||
+          supplied.some(
+            (entry: unknown) =>
+              object(entry) &&
+              entry.id === item.id &&
+              entry.task === item.task &&
+              entry.run === item.run &&
+              entry.version === item.version,
+          )),
+    );
+    const live = pending.flatMap((incident) => {
+      const task = s.tasks.find((item) => item.id === incident.task);
+      const latest = s.attempts.findLast((run) => run.task === incident.task && run.version === incident.version);
+      if (
+        !task ||
+        task.cancelled ||
+        task.accepted ||
+        !task.problem ||
+        task.version !== incident.version ||
+        latest?.run !== incident.run
+      ) {
+        incident.status = "resolved";
+        return [];
+      }
+      return [{ incident, task }];
+    });
+    const target = supplied ? live.find(({ task }) => task.id === body.task) : undefined;
+    const task = target?.task;
     const action = body.action;
     const routeId = words(body.route) ? body.route : task?.route;
-    const change = words(body.change) ? body.change : words(body.report) ? body.report : "";
+    const change = (words(body.change) ? body.change : words(body.report) ? body.report : "").slice(0, 500);
     const allowed =
       task &&
       routeId &&
@@ -1245,25 +1279,34 @@ export class Project {
       result.outcome === "done" &&
       (action === "retry" || action === "reroute") &&
       task?.problem &&
+      !task.paused &&
+      !hold(s, task.id) &&
+      !s.attempts.some((item) => item.task === task.id && item.status !== "done") &&
       allowed &&
       words(change) &&
+      !s.attempts.some(
+        (item) =>
+          item.task === task.id &&
+          item.version === task.version &&
+          item.route.id === routeId &&
+          item.retry?.change === change,
+      ) &&
       usedCalls(s, task) < (task.maxCalls ?? 2)
     ) {
-      this.releaseTask(s, task, routeId, task.problem, change.slice(0, 500));
-      for (const incident of pending) if (incident.task === task.id) incident.status = "resolved";
-      for (const incident of pending) if (incident.status === "triaging") incident.status = "open";
+      this.releaseTask(s, task, routeId, task.problem, change);
+      for (const { incident } of live) if (incident.status === "triaging") incident.status = "open";
       return;
     }
-    for (const incident of pending) incident.status = "human";
-    const target = task?.id ?? pending[0]?.task ?? TRIAGE;
-    this.failure(
-      s,
-      target,
-      clip(body.report) || result.error || "经理没有给出可执行的故障处理决定",
-      undefined,
-      undefined,
-      true,
-    );
+    // An invalid, human, failed, or stale decision must not lose the other tasks in the batch. Each live task has
+    // its own approval and original failure evidence. Never assign a named target's explanation to unrelated tasks.
+    for (const entry of live) {
+      entry.incident.status = "human";
+      const detail =
+        entry === target
+          ? clip(body.report) || result.error || "经理没有给出可执行的故障处理决定"
+          : result.error || "经理未给出此任务可执行的故障处理决定";
+      this.failure(s, entry.task.id, `${entry.task.problem}\n${detail}`, undefined, undefined, true);
+    }
   }
   receive(
     run: number,
