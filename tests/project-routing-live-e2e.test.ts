@@ -299,6 +299,14 @@ test("actual fast failure changes only its next attempt to strong, with exact mo
     assert.ok(priorFast?.reasons.includes("quality-floor"));
     assert.equal(priorFast?.quality.failed, 1);
     assert.ok(!priorFast?.reasons.includes("pool-calls"));
+    assert.equal(newAlpha.routingBasis?.selectedRouteId, "strong");
+    const persistedFast = newAlpha.routingBasis?.candidates.find((c) => c.routeId === "fast");
+    assert.ok(persistedFast?.reasons.includes("quality-floor"));
+    assert.equal(persistedFast?.quality.failed, 1);
+    assert.ok(!persistedFast?.reasons.includes("pool-calls"));
+    assert.ok(!persistedFast?.reasons.includes("locked-route"));
+    assert.ok(newAlpha.reason.includes("Definitive terminal technical failure in run " + alpha.run));
+    assert.ok(newAlpha.reason.includes("verified next-route recommendation strong"));
     assert.ok(newAlpha.routing?.candidates.find((c) => c.routeId === "fast")?.reasons.includes("locked-route"));
     assert.equal(newAlpha.routingFixture, true);
     assert.equal(newAlpha.tokenReservation, 150);
@@ -344,6 +352,11 @@ test("actual fast failure changes only its next attempt to strong, with exact mo
     );
     assert.equal(done.tasks.find((t) => t.id === "beta")?.pendingRoute, undefined);
     assert.equal(done.attempts.length, 4);
+    const acceptedAlpha = done.attempts.find((a) => a.run === newAlpha.run)!;
+    assert.deepEqual(acceptedAlpha.routingBasis, newAlpha.routingBasis);
+    assert.deepEqual(acceptedAlpha.routing, newAlpha.routing);
+    assert.equal(acceptedAlpha.reason, newAlpha.reason);
+    assert.equal(done.attempts.find((a) => a.run === alpha.run)?.routingBasis, undefined);
     assert.deepEqual(
       done.attempts.map((a) => [a.task, a.route.id]),
       [
