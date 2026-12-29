@@ -59,7 +59,8 @@ export function memoryPolicyRequirements(policy: unknown): {
       Reflect.ownKeys(policy).every(
         (k) => k === "enabled" || k === "readers" || k === "summaries" || k === "checkpointPublishers",
       ) &&
-      (!own(policy, "summaries") || policy.summaries === true),
+      (!own(policy, "summaries") || policy.summaries === true) &&
+      (own(policy, "checkpointPublishers") || policy.checkpointPublishers === undefined),
     "Memory sharing requires explicit owner policy {enabled:true, readers?..., summaries?:true, checkpointPublishers?...}",
   );
   if (policy.readers !== undefined) {
@@ -81,7 +82,7 @@ export function memoryPolicyRequirements(policy: unknown): {
             (target) => typeof target === "string" && ID.test(target) && target !== reader,
           ) &&
           (grant.source === undefined || (own(grant, "source") && grant.source === true)) &&
-          (!own(grant, "checkpoints") || grant.checkpoints === true),
+          (own(grant, "checkpoints") ? grant.checkpoints === true : grant.checkpoints === undefined),
         "Memory grant requires exact other registered task IDs and optional explicit source:true / checkpoints:true",
       );
       taskIds.add(reader);
@@ -117,10 +118,9 @@ export function memoryPolicyRequirements(policy: unknown): {
   return { taskIds: [...taskIds], checkpointOutputs };
 }
 
-/** Actual project validation is mandatory after planning and on owner policy change. */
-export function validateMemorySharing(config: MemoryConfig): void {
-  if (config.memorySharing === undefined) return;
+function policyMembership(config: MemoryConfig) {
   const requirements = memoryPolicyRequirements(config.memorySharing);
+  if (config.memorySharing === undefined) return requirements;
   const ids = new Set(config.tasks.map((t) => t.id));
   required(
     config.tasks.length <= MEMORY_TASK_LIMIT && ids.size === config.tasks.length && [...ids].every((id) => ID.test(id)),
@@ -130,6 +130,12 @@ export function validateMemorySharing(config: MemoryConfig): void {
     requirements.taskIds.every((id) => ids.has(id)),
     "Memory policy must name registered tasks",
   );
+  return requirements;
+}
+
+/** Actual project validation is mandatory after planning and on owner policy change. */
+export function validateMemorySharing(config: MemoryConfig): void {
+  const requirements = policyMembership(config);
   if (!Object.keys(requirements.checkpointOutputs).length) return;
   const owners = new Map<string, { task: string; name: string }[]>();
   for (const task of config.tasks)
@@ -152,7 +158,9 @@ export function memoryGrant(
   config: MemoryConfig,
   reader: string,
 ): { tasks: string[]; source?: true; checkpoints?: true } | undefined {
-  validateMemorySharing(config);
+  // Accepted-artifact readers do not gain publication authority. The checkpoint endpoint separately
+  // checks current Work/Attempt ownership, so a stale publisher registration cannot break ordinary reads.
+  policyMembership(config);
   if (!ID.test(reader) || !config.tasks.some((t) => t.id === reader)) return;
   const policy = config.memorySharing as MemorySharing | undefined;
   if (!policy?.enabled || !policy.readers || !own(policy.readers, reader)) return;
@@ -160,7 +168,7 @@ export function memoryGrant(
   return {
     tasks: [...grant.tasks],
     ...(grant.source && { source: true }),
-    ...(grant.checkpoints && { checkpoints: true }),
+    ...(own(grant, "checkpoints") && grant.checkpoints === true && { checkpoints: true }),
   };
 }
 
@@ -464,7 +472,9 @@ function taskStatus(task: TaskView, current?: AttemptView) {
 // enums, stable IDs, counters, and immutable index digests. Each section's omitted count is explicit.
 export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceIndex): ProjectMemory | undefined {
   if (state.config.memorySharing === undefined) return;
-  validateMemorySharing(state.config);
+  // Provisional checkpoints are deliberately not projected; their effective output ownership is checked
+  // by the owner-admission validator and the current-attempt checkpoint protocol, not by snapshot reads.
+  policyMembership(state.config);
   const summaries =
     own(state.config.memorySharing as MemorySharing, "summaries") &&
     (state.config.memorySharing as MemorySharing).summaries === true;

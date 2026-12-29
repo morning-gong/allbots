@@ -57,6 +57,7 @@ flowchart TD
 
 - `readers` 精确指定能够读取其他哪些任务的已验收原文；源码另需 `source: true`。通过任务尝试级授权的本地只读接口按名称、版本和哈希查询，不是任意目录/文件系统访问，读取结果有审计记录。
 - 可另行授权 `summaries: true`，共享少量真正来自已验收产物的短摘录。每份终态最多 4 条，每条 16–240 个 Unicode 字符（更短文件须全文），绑定产物和摘录 SHA-256，省略不安全、过期或来源不明的内容；整份快照最多 64 KiB，并标明省略数量。摘录证明来自哪份文件，不证明该文件内结论的事实正确性。
+- 若并行任务确需参考尚未验收的草稿，可另设 `checkpointPublishers`（每个登记任务仅限准确的已声明产物名），并给指定读取者 `checkpoints: true`。当前授权执行尝试可以主动发布有限的不可变 UTF-8 草稿，另一当前授权尝试按确切版本、轮次、checkpoint ID 和 SHA-256 读取。发布与读取是独立令牌权限，不访问任意路径；草稿明确标注为临时参考，不自动注入项目记忆、不触发依赖派单或验收。真实厂商主动发布/读取的能力仍需单独验证。
 
 详细的权限、撤销、快照和读取命令见[共享项目记忆与审计](docs/project-memory.md)。真实厂商能否使用所提供的本地读取入口仍需单独验证。
 
@@ -125,7 +126,8 @@ node bin/agent-autoloop.ts project install-skill <App 的 skills 目录>
 | `project confirm <项目> <方案版本>` | 准确确认负责人已检查的方案 |
 | `project run <项目> --watch` | 在独立终端持续调度；可在另一入口干预 |
 | `project progress <项目>` / `project timeline <项目>` | 查看任务等待原因、审批、尝试状态或可核对时间线 |
-| `project memory <项目>` / `project memory-audit <项目>` | 查询已启用的共享记忆及读取审计 |
+| `project memory <项目>` / `project memory-history <项目>` | 查询启用中的共享记忆及快照历史 |
+| `project memory-audit <项目>` / `project checkpoint-list <项目>` | 原本机负责人查看读取/发布审计与草稿元数据，停用记忆后仍可查；不提供历史草稿原文或恢复权限 |
 | `project code-validate <项目> <owner-test-request.json>` | 负责人明确授权运行独立集成 worktree 中已跟踪的 Node 测试 |
 | `project export <项目> <目录>` | 导出通过门槛的文本交付物 |
 

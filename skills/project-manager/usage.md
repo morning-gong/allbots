@@ -189,6 +189,16 @@ To require an independent review of actual Git differences and an owner-run inte
 
 负责人需要允许指定任务读取其他任务的已验收证据时，可在 owner envelope 或手工配置里明确填写 memorySharing 策略，或在没有活跃尝试时从本地 owner CLI 显式启用。可再指定 `summaries: true` 允许项目内共享少量附准确文件、生产者版本及哈希的短原文摘录（不是模型隐藏推理或独立事实验证）。经理只能沿用该权限，不能扩大授权。查看 [共享项目记忆与审计](../../docs/project-memory.md)。真实厂商 CLI 读取能力仍需验证。
 
+需要参考另一并行任务的未验收草稿时，负责人还可显式登记 `checkpointPublishers` 及对应 `readers` 的 `checkpoints: true`，分别限定发布者的准确声明产物名与读取范围。当前尝试使用独立发布凭据主动提交有界、不可变的文本草稿，读取者按确切轮次、版本、checkpoint ID 和内容哈希查询；不扩大文件系统权限，不自动注入、释放依赖或通过验收，也与 `summaries` 授权相互独立。禁用记忆后，原本机负责人仍可用 `project memory-audit`、`project checkpoint-list` 查看历史审计和草稿元数据，不提供历史草稿原文或恢复权限。详见[临时检查点协议](../../docs/project-memory.md#optional-active-provisional-checkpoints)。
+
+配置中的 `memorySharing` 对象可写为（替换成实际任务编号和该发布任务已声明的普通输出名）。在已有项目中追加此类权限，仅允许原本机启动负责人在活跃或待核实尝试全部结算后执行 `project memory-enable <项目> <owner-policy.json>`，不能从 Gmail 或委托入口授权：
+
+```json
+{"enabled":true,"checkpointPublishers":{"research-a":["notes.txt"]},"readers":{"research-b":{"tasks":["research-a"],"checkpoints":true}}}
+```
+
+发布者和读取者必须是有对应授权的当前活跃尝试，且在支持受限本地访问的已登记管理路线运行。发布使用独立 `AGENT_AUTOLOOP_MEMORY_PUBLISH_URL/TOKEN`，JSON POST 仅含 `{id,name,text}`（每条文本 ≤8 KiB，每轮最多 8 条）。读取用原只读凭据先请求 `{id,kind:"checkpoint-index",targetTask,run,version}`，再按返回的准确 `checkpointId`、`name` 和 `expectedSha256` 提交 `kind:"checkpoint"`（同时保留目标任务、轮次、版本）。不要打印、传送令牌或在草稿内放置秘密。真实厂商能否实际主动发布或读取仍未验证。
+
 ### 动态想法、冲突与模型路线
 
 - [动态协作](../../docs/dynamic-collaboration.md)：授权入口的 `kind: "idea"`（`mode: "manager"` 或 `mode: "suggestion"`），可用 `priority`（0–10，默认 0）调整意图分析队列；用 `kind: "idea-decision"` 的当前提案哈希确认普通变更。自动新增仅限明确有界 `autoAdd` 策略允许的独立文本任务。新增编码任务只针对已有固定 workspace、独立源码复核及人工验收的项目，原本机负责人须另用 `project idea-code-adopt <项目> <owner-request.json>` 精确授权；不能通过邮件或普通决定采纳，也不会自动合并源码。见[本机编码新增授权](../../docs/dynamic-collaboration.md#explicit-local-approval-for-a-new-coding-task)。建议的读取机会不是厂商实时采纳的证明。

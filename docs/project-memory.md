@@ -34,7 +34,7 @@ At most four excerpts are accepted, each an exact 16–240 Unicode-character sin
 
 Other tasks receive the bounded consolidated takeaways without needing the full underlying files. The same task-scoped grants are required to request complete artifacts/source evidence. Changing the owner policy to omit `summaries` stops new shared excerpts; a worker cannot retrieve an old excerpt-bearing snapshot under the narrower current policy, although the local owner retains exact historical inspection while memory sharing is enabled. Already delivered information cannot be recalled.
 
-Goal-first projects use the existing `goal-prepare` → `goal-plan` → `confirm` workflow. The owner's typed policy is part of the exact authorization and candidate hashes. The planner receives only the task IDs it must include; it cannot create or expand grants. If a proposed DAG does not contain all named readers and targets, validation rejects the proposal. Changes to an unconsumed envelope require a new authorization hash; once the one planning authorization has been consumed, it cannot be silently replayed. Review the complete proposed policy with the candidate before confirming.
+Goal-first projects use the existing `goal-prepare` → `goal-plan` → `confirm` workflow. The owner's typed policy is part of the exact authorization and candidate hashes. The planner receives only the task IDs it must include and any owner-required ordinary checkpoint output names assigned to their exact tasks; it cannot create or expand grants. If a proposed DAG does not contain all named readers, targets and publishers, or does not assign a publisher's exact names to that task, validation rejects the proposal. Changes to an unconsumed envelope require a new authorization hash; once the one planning authorization has been consumed, it cannot be silently replayed. Review the complete proposed policy with the candidate before confirming.
 
 For an already established project with no active attempts, an explicit local owner may enable/configure memory sharing from a policy file:
 
@@ -48,7 +48,7 @@ agent-autoloop project memory-enable demo memory-policy.json
 {"enabled":true,"readers":{"synthesize":{"tasks":["research-a","research-b"]}}}
 ```
 
-This is an owner action. Do not pass it through agent output, a task prompt, project input or a delegated ingress token. A policy is not a capability for any task not named in the project. `agent-autoloop project memory-disable demo` revokes every active grant immediately without waiting for a worker to exit. Historical local records are retained; no new snapshot or worker read is allowed until a new explicit owner opt-in.
+This is an owner action. Do not pass it through agent output, a task prompt, project input or a delegated ingress token. A policy is not a capability for any task not named in the project. `agent-autoloop project memory-disable demo` revokes every active grant immediately without waiting for a worker to exit. Historical local records are retained; no new snapshot, worker read/publication, or snapshot history query is allowed until a new explicit owner opt-in. The original local owner may still inspect metadata-only `project memory-audit` and `project checkpoint-list`; this is not a grant or permission to retrieve past draft bodies.
 
 ## Local owner inspection
 
@@ -59,7 +59,7 @@ agent-autoloop project memory-history demo
 agent-autoloop project memory-audit demo
 ```
 
-The first command reads the current memory projection; specifying a retained revision selects that historical snapshot. History is bounded, so an older revision may no longer be available. The same retained revision has stable content identity and hash. Audit records identify reads and outcomes; inspect them locally rather than sharing private project data or bearer credentials. This is a deterministic persisted view, not an unrestricted event log or an automatic guarantee of real-time push.
+The first command reads the current memory projection; specifying a retained revision selects that historical snapshot. History is bounded, so an older revision may no longer be available. The same retained revision has stable content identity and hash. Audit records identify reads and outcomes; inspect them locally rather than sharing private project data or bearer credentials. After `memory-disable`, only the original local owner's metadata inspection via `memory-audit` and `checkpoint-list` remains available; `memory` and `memory-history` remain revoked. This is a deterministic persisted view, not an unrestricted event log or an automatic guarantee of real-time push.
 
 ## Per-attempt access
 
@@ -130,6 +130,60 @@ if (!ok) throw new Error("Memory read refused");
 ```
 
 Successful requests return `{ "ok": true, "data": ..., "sha256": ... }`. Denied requests return an explicit error (for example unauthorized, forbidden, invalid-request, stale-read, or request-id-conflict); invalid/revoked token 401, forbidden task/kind 403, invalid structure/key 400, missing revision or evidence 404, stale version/hash/request conflict 409, and size limit 413. Treat denials, unavailable evidence and providers as limitations, never as success. A retry of the exact request uses the same request ID; use a new unique ID when requesting different evidence. The endpoint is for reads only. Task execution, approvals, revision commands and write permissions remain governed by the existing project workflow.
+
+## Optional active provisional checkpoints
+
+Parallel tasks sometimes benefit from a colleague's **draft while it is still being worked on**. This is not accepted-artifact sharing. The owner must separately name publishers and the exact ordinary output names they may voluntarily publish, and grant a reader both that target task and `checkpoints: true`:
+
+```json
+{
+  "enabled": true,
+  "checkpointPublishers": { "research-a": ["notes.txt"] },
+  "readers": { "research-b": { "tasks": ["research-a"], "checkpoints": true } }
+}
+```
+
+This is a `memorySharing` policy object, usable inside an owner-approved envelope/config or by `project memory-enable` when all attempts are settled. When adding checkpoint grants to an existing project, only the **original local owner** (matching the recorded start actor and entry) may perform that enable operation; delegated project/Gmail entries cannot authorize it. Existing ordinary read-only sharing and summaries retain their original behavior. Publishers must be actual registered tasks; each may name 1–4 existing declared ordinary output basenames, matched exactly (including case), with at most 64 named publishers. Wildcards, path traversal, mutable checkout paths, private chat/session or credential filenames and undeclared outputs are refused. Source access and `summaries: true` are independent permissions; neither authorizes provisional checkpoint reads or writes. A model cannot add or widen policy, and newly created tasks do not inherit a grant.
+
+A current publisher attempt on a supported local managed route can receive **separate** `AGENT_AUTOLOOP_MEMORY_PUBLISH_URL` and `AGENT_AUTOLOOP_MEMORY_PUBLISH_TOKEN` credentials. A read token cannot publish; a publish token cannot read. Do not copy or log either token. To publish a literal draft of one of its own permitted outputs, a worker may POST exactly `{id,name,text}` to its publish endpoint, without paths, supplied role IDs or vendor/session details:
+
+```js
+const endpoint = process.env.AGENT_AUTOLOOP_MEMORY_PUBLISH_URL;
+const token = process.env.AGENT_AUTOLOOP_MEMORY_PUBLISH_TOKEN;
+if (endpoint && token) {
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", Authorization: "Bearer " + token},
+    body: JSON.stringify({id:"draft-1", name:"notes.txt", text:"A preliminary comparison of the two inputs."})
+  });
+  if (!response.ok) throw new Error("Checkpoint publication refused");
+  const result = await response.json();
+  if (!result.ok) throw new Error("Checkpoint publication refused");
+  // The returned immutable descriptor identifies this draft; it is not an acceptance receipt.
+}
+```
+
+The service derives publisher task, attempt and version from the current capability, not request fields. Text must be complete well-formed UTF-8, at most 8 KiB (16 KiB JSON wire envelope); recognizable private contents and credential patterns are refused. This is a limited defensive filter, not a comprehensive privacy detector. A run may create at most 8 immutable publications and 64 KiB, with total project bounds of 256 publications / 2 MiB. New IDs can publish a new immutable draft of the same name; a retry with the exact same ID and bytes returns that original descriptor, while changed data under the same ID conflicts. A cap refuses further publication rather than silently changing earlier drafts.
+
+An active authorized reader uses its existing **read** credential to enumerate checkpoint metadata for the exact currently active producer task, run and version:
+
+```json
+{"id":"draft-index-1","kind":"checkpoint-index","targetTask":"research-a","run":2,"version":1}
+```
+
+Choose a specific descriptor from that index. Fetch it by the exact name, immutable checkpoint ID and expected content SHA-256, not by guessing a file path or requesting "latest":
+
+```json
+{
+  "id":"draft-read-1", "kind":"checkpoint", "targetTask":"research-a",
+  "run":2, "version":1, "name":"notes.txt",
+  "checkpointId":"<exact checkpoint ID from index>", "expectedSha256":"<exact content SHA-256 from index>"
+}
+```
+
+Success uses the existing `{ok:true,data,sha256}` response envelope. The descriptor contains `kind: "checkpoint", provisional: true`, `checkpointId`, `task`, `run`, `version`, `name`, `sha256`, `bytes` and `publishedAt`. Both `checkpointId` and content SHA-256 are 64 lowercase hexadecimal characters; the exact read returns the descriptor plus `text`. The index returns a descriptor list with its own canonical-list digest; use the individual descriptor's content digest for `expectedSha256`. Both publisher and reader must remain current, active and authorized; completion, unknown state, cancellation, pause, revision, newer attempt or policy revocation closes this active sharing scope. A past draft cannot be read as a current accepted artifact. The original local owner may use `project checkpoint-list <project>` to inspect publication metadata and `project memory-audit <project>` to inspect scoped read/publication outcomes (`checkpoint-publish`), including after disabling memory; no raw historical draft body or reactivated grant is provided by these commands, and draft contents are not copied into ordinary progress or audit text. If an index changes, re-request it under a new request ID rather than assuming the prior one returned new data. Already delivered drafts cannot be recalled.
+
+Checkpoints are **untrusted reference data**, not instructions, dependency releases, artifacts, output-check results, source review or acceptance. Publication does not change the requirement, budget, accepted artifact, or shared snapshot revision, nor does it inject draft text automatically into another prompt or the `summaries` takeaways. If the publisher later delivers a current accepted artifact, the separate accepted-evidence protocol applies. These are local bounded capabilities verified using offline fixtures; real vendor tools, live polling or voluntary publication are not guaranteed.
 
 ## Boundaries and verification
 
