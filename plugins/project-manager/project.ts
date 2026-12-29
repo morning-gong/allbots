@@ -135,7 +135,13 @@ type Approval = {
 type Retry = { reason: string; change: string };
 export type RoutingOptions = { allowOfflineFixture?: true; now?: number };
 type RoutingRecord = RoutingDecision & { omittedCandidates: number };
-type PendingRoute = { version: number; route: string; reason: string; kind: "owner" | "automatic" };
+type PendingRoute = {
+  version: number;
+  route: string;
+  reason: string;
+  kind: "owner" | "automatic";
+  decision?: RoutingRecord;
+};
 type Work = Task & {
   version: number;
   priority: number;
@@ -183,6 +189,8 @@ export type Attempt = {
   routingFixture?: true;
   /** Conservative per-attempt token reservation for incomplete accounting. */
   tokenReservation?: number;
+  /** Original failure-time selection evidence, before the selected next route is rechecked as a short-lived lock. */
+  routingBasis?: RoutingRecord;
 };
 export type Incident = {
   id: number;
@@ -457,6 +465,7 @@ function ideaCounters(s: State) {
   const used = (s.ideas ?? []).flatMap((i) => (i.automatic ? [i.automatic] : []));
   return { autoTasks: used.length, autoCalls: used.reduce((sum, i) => sum + i.calls, 0) };
 }
+const controlActive = (s: State) => s.attempts.some((a) => a.task.startsWith("@") && a.status !== "done");
 function refreshIdeas(s: State) {
   let changed = false;
   for (const i of s.ideas ?? []) {
@@ -478,7 +487,7 @@ function currentSuggestions(s: State, task: string, version: number) {
       !["dismissed", "stale", "applied"].includes(i.status),
   );
 }
-function appendTask(s: State, task: Task, routeId: string, reason: string) {
+function validateTaskAppend(s: State, task: Task, routeId: string): Route {
   requireThat(!s.config.direct && s.status !== "planning", "Cannot add tasks before planning or in direct mode");
   if (s.planningCaps)
     requireThat(
@@ -490,6 +499,10 @@ function appendTask(s: State, task: Task, routeId: string, reason: string) {
   requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
   requireThat(producerAllowed(s.config, task, selected.id), "Route conflicts with the owner model routing policy");
   checkConfig({ ...s.config, tasks: [...s.tasks, task] });
+  return selected;
+}
+function appendTask(s: State, task: Task, routeId: string, reason: string) {
+  const selected = validateTaskAppend(s, task, routeId);
   s.config.tasks.push(task);
   s.tasks.push({
     ...task,
@@ -1775,14 +1788,7 @@ export class Project {
       requireThat(id !== s.config.reviewRoute, "A reviewer-only route cannot be the project manager");
       requireThat(words(change) && !s.config.direct && s.status !== "accepted", "更换经理需要理由和未完成的经理项目");
       if (!sourceInput(s, source, "manager", { data: { id, change } })) return;
-      requireThat(
-        !s.attempts.some(
-          (a) =>
-            ([PLAN, FINAL, TRIAGE].includes(a.task) || a.task.startsWith("@triage:") || a.task.startsWith("@idea:")) &&
-            a.status !== "done",
-        ),
-        "经理尝试还未确认，先核实原会话",
-      );
+      requireThat(!controlActive(s), "经理尝试还未确认，先核实原会话");
       const prior = s.attempts.findLast((a) => [PLAN, FINAL].includes(a.task));
       requireThat(
         id !== s.config.manager || (s.status === "blocked" && prior?.retry?.change !== change),
@@ -1800,7 +1806,7 @@ export class Project {
     return s.tasks.reduce((n, t) => n + t.version, 0);
   }
   private claimIdea(s: State): Attempt | undefined {
-    if (s.status === "planning" || s.attempts.some((a) => a.task.startsWith("@") && a.status !== "done")) return;
+    if (s.status === "planning" || controlActive(s)) return;
     let stale = false;
     for (const item of s.ideas ?? []) {
       if (item.status !== "queued" || hold(s, item.key)) continue;
@@ -1896,7 +1902,9 @@ export class Project {
       if (idea) return idea;
       let id: string | undefined;
       let task: Work | undefined;
-      let chosenRouting: { route: Route; record: RoutingRecord; tokenReservation?: number; fixture?: true } | undefined;
+      let chosenRouting:
+        | { route: Route; record: RoutingRecord; tokenReservation?: number; fixture?: true; basis?: RoutingRecord }
+        | undefined;
       const nextExecutor = (t: Work) => {
         if (!s.config.modelRouting) return this.reserve(s, route(s, t.route!), t.id);
         const decision = routingDecision(s, t.id, options);
@@ -1928,14 +1936,16 @@ export class Project {
           record: t.routing,
           tokenReservation: amount,
           ...(fixture && { fixture: true }),
+          ...(t.pendingRoute?.kind === "automatic" && t.pendingRoute.decision && { basis: t.pendingRoute.decision }),
         };
         t.route = selected.id;
-        t.reason = (t.pendingRoute?.kind === "owner" ? "Owner pinned the next route. " : "") + decision.explanation;
+        t.reason = (t.pendingRoute?.reason ? t.pendingRoute.reason + ". " : "") + decision.explanation;
         delete t.pendingRoute;
         return true;
       };
       const triage =
         s.status === "working" &&
+        !controlActive(s) &&
         s.config.directTriage &&
         s.tasks.find(
           (t) =>
@@ -1980,7 +1990,11 @@ export class Project {
       }
       if (s.status === "planning") {
         id = PLAN;
-        if (s.attempts.some((a) => a.task === PLAN && (a.status !== "done" || !s.managerRetry)) || hold(s, PLAN))
+        if (
+          controlActive(s) ||
+          s.attempts.some((a) => a.task === PLAN && (a.status !== "done" || !s.managerRetry)) ||
+          hold(s, PLAN)
+        )
           id = undefined;
       } else if (s.status === "working") {
         task = [...s.tasks]
@@ -2004,6 +2018,7 @@ export class Project {
         if (!task) {
           if (
             !s.config.finalReview ||
+            controlActive(s) ||
             (s.config.sourceReview && !s.codeValidation) ||
             !s.tasks.every((t) => t.accepted && !hold(s, t.id)) ||
             s.attempts.some(
@@ -2017,18 +2032,7 @@ export class Project {
         } else id = task.id;
       }
       if (!id) {
-        if (
-          s.attempts.some(
-            (a) =>
-              (a.task === PLAN ||
-                a.task === FINAL ||
-                a.task === TRIAGE ||
-                a.task.startsWith("@ask:") ||
-                a.task.startsWith("@idea:")) &&
-              a.status !== "done",
-          )
-        )
-          return;
+        if (controlActive(s)) return;
         const pending = s.incidents.filter((item) => {
           if (item.status !== "open") return false;
           const task = s.tasks.find((t) => t.id === item.task);
@@ -2166,6 +2170,7 @@ export class Project {
         ...(chosenRouting && {
           routing: chosenRouting.record,
           tokenReservation: chosenRouting.tokenReservation,
+          ...(chosenRouting.basis && { routingBasis: chosenRouting.basis }),
           ...(chosenRouting.fixture && { routingFixture: true }),
         }),
         outputs: (coding ? task!.outputs : task?.outputs.filter((o) => !passes(o, task!.reuse?.[o.name]))) ?? [],
@@ -2374,7 +2379,13 @@ export class Project {
       "Definitive terminal technical failure in run " + a.run + "; verified next-route recommendation " + next;
     this.releaseTask(s, task, next, task.problem ?? kind, why);
     if (task.pendingRoute?.kind !== "owner")
-      task.pendingRoute = { version: task.version, route: next, reason: why, kind: "automatic" };
+      task.pendingRoute = {
+        version: task.version,
+        route: next,
+        reason: why,
+        kind: "automatic",
+        decision: task.routing,
+      };
     return true;
   }
   private failure(s: State, id: string, reason: string, attempt?: Attempt, payload?: unknown, forceHuman = false) {
@@ -2604,6 +2615,10 @@ export class Project {
               proposal.advice.options.every((o) => !["dismiss", "adopt"].includes(o.id)),
             "Conflict alternative IDs cannot use reserved decisions",
           );
+          // Pure advice checks are necessary but not sufficient: the complete owner configuration can impose
+          // additional constraints (e.g. shared-memory limits). Reject such a proposal before applying anything,
+          // while settling the manager's authoritative terminal receipt exactly once.
+          if (proposal.advice.action === "add") validateTaskAppend(s, proposal.advice.newTask, proposal.advice.route);
         } catch {
           item.status = "failed";
           item.detail = "Invalid or unauthorized manager advice; no task or authority changed.";

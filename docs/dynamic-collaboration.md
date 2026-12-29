@@ -1,6 +1,45 @@
-# Proposed next slice: living project memory and live collaboration
+# Living project memory and dynamic collaboration
 
-This is a design specification, **not implemented functionality**. Current Allbots already persists authorized inputs, task dependency versions, attempts, receipts, decisions and evidence; creates isolated Git worktrees; passes indexed artifact contents; and exposes progress and a read-only timeline. Use those foundations before adding a second orchestration engine. Cross-project shared subscriptions, automatic source merges and arbitrary model session access are deliberately outside this slice.
+This page distinguishes the currently implemented local protocol from the longer-term design. Allbots persists authorized inputs, task dependency versions, attempts, receipts, decisions and evidence; creates isolated Git worktrees; passes indexed artifact contents; and exposes progress and a read-only timeline. Cross-project shared subscriptions, automatic source merges and arbitrary vendor-session access are deliberately outside this slice.
+
+## Current implementation and operator workflow
+
+- Shared memory: implemented as the opt-in, bounded, versioned [project memory protocol](project-memory.md). A worker can explicitly read current accepted named evidence with scoped authorization; it cannot browse another worker's unrestricted filesystem, raw chats or an unverified mutable checkout.
+- Dynamic ideas: owner-authorized `idea` input is persisted before any manager sees it. One budget-accounted, read-only `@idea:N` manager turn proposes no change, a new task, a revision, or a conflict. With a spare execution slot the manager can work while existing agents continue. Without capacity or budget, the idea waits; it does not silently stop unrelated workers.
+- Automatic addition: optional owner policy below authorizes only bounded, independent, text-output tasks on existing managed routes, subject to existing task/call/token limits and the final-review reservation. Without this policy or available capacity, additions and all existing-contract revisions require an exact proposal decision. No arbitrary tool/route/workspace grants.
+- Direct suggestions: an authenticated task-targeted suggestion binds to the exact task version and current known attempt (or, if not running, one next safe attempt). With owner-enabled memory sharing and a supported local managed route, the active worker can poll its own `kind:suggestions` endpoint. This is a read, **not proof of delivery/adoption and not a live vendor-session switch**. A bound suggestion is not silently replayed into another attempt; if the provider cannot read it, the manager can propose a new approved contract version. A stale target or unauthorized/duplicate altered input is refused.
+- Conflict handling: a manager can flag overlapping dependencies or reported cross-task incompatibility using the actual earlier owner suggestions and typed alternatives. A pending conflict/revision freezes new dispatch of only the affected closure; unrelated tasks continue, and old in-flight attempts may finish only for their old version. An exact owner choice atomically applies one typed contract revision and invalidates its dependent versions and old acceptance. Multiple coordinated contract changes may require further explicitly validated revisions. The conflict report is advisory, not an automatic semantic proof that every possible inconsistency was found.
+- Model routing: implemented as an optional [evidence-based next-attempt router](model-routing.md), with owner-approved scopes, measured/estimated quality and costs, conservative reservations and safe terminal-failure transitions. Do not infer actual installed supplier capability or pricing from a local fixture or catalog response.
+
+Example opt-in in the owner-approved goal envelope or project config (routes/tasks must actually be registered):
+
+```json
+{"dynamicIntent":{"enabled":true,"maxIdeas":32,"autoAdd":{"routes":["executor"],"maxNewTasks":3,"maxCallsPerTask":2,"maxTotalCalls":4}},"memorySharing":{"enabled":true}}
+```
+
+Use an already-authorized project entry. For CLI, acquire its `project grant` token through the existing owner workflow and use the `AGENT_AUTOLOOP_PROJECT_TOKEN` environment variable. Do not put the token into a message, config or artifact. Submit a JSON input file:
+
+```json
+{"kind":"idea","id":"study-option-1","mode":"manager","text":"Add a short independent comparison of alternative approaches."}
+```
+
+Or a directed owner suggestion with an exact existing task/version:
+
+```json
+{"kind":"idea","id":"design-suggestion-1","mode":"suggestion","targetTask":"design","baseVersion":2,"text":"Please consider the alternative layout while working; keep the current acceptance rules unless separately approved."}
+```
+
+`agent-autoloop project input demo owner idea.json` returns the persisted idea key/status. Continue `agent-autoloop project run demo --watch` and inspect `project status`, `progress`, or `timeline`. Read the **complete proposed delta** from status, including affected tasks, alternatives and estimated calls. An explicit replacement may name `supersedes` prior authenticated input IDs for the same target; unrelated inputs are never replaced merely because a later message arrived.
+
+For a pending proposal, use the actual approval key, exact SHA-256 and choice shown by the project. The ordinary legacy decision command does not authorize an idea:
+
+```json
+{"kind":"idea-decision","id":"owner-choice-1","key":"@idea:1","sha256":"<exact proposal hash>","decision":"adopt"}
+```
+
+Use `dismiss` to preserve the old contract, or an exact named conflict option. Do not copy the example hash. Previously applied identical owner input/decision IDs are idempotent; changed text under the same ID, outdated basis, or invalid approval hash cannot repeat a dispatch. A manager receipt or artifact is never itself owner authorization. Real vendor live advice/polling availability remains unverified; offline tests exercise the actual scheduler, local HTTP capability and authenticated input protocol, not a paid provider.
+
+## Design rationale and remaining boundaries
 
 ## 1. Project memory + authorized detail retrieval
 
