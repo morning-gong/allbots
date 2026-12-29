@@ -90,6 +90,7 @@ export function summarize(state: State, root: string) {
     waits,
     approvals,
     budget: state.budget,
+    ...(state.codeReviewGate && { codeReviewGate: state.codeReviewGate }),
     dispatch: state.dispatch,
     incidents: state.incidents?.filter((item) => item.status !== "resolved") ?? [],
     ...worktreeHandoffs(state.config, state.attempts, root),

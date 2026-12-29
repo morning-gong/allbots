@@ -7,7 +7,7 @@ import { privateDirectory } from "../../host/files.ts";
 import { HOME } from "../../host/home.ts";
 import { answerDraft, draftRevision, draftStatus, prepare, readDraft, startDraft, withIntakeLock } from "./intake.ts";
 import { summarize } from "./summary.ts";
-import { Project, type Config, type Source } from "./project.ts";
+import { Project, type Config } from "./project.ts";
 import {
   goalStatus,
   goalStarted,
@@ -16,7 +16,6 @@ import {
   prepareGoal,
   planGoal,
   readApprovedPlanning,
-  type ApprovedPlanning,
 } from "./goal-proposal.ts";
 import { capability, resolveRoutes, scheduler } from "./run.ts";
 import { catalog } from "../workbuddy/agent.ts";
@@ -26,6 +25,7 @@ agent-autoloop project workbuddy-models [官方 CLI 路径]
 agent-autoloop project draft <项目> <发起入口>
 agent-autoloop project goal-prepare <项目> <owner-envelope.json>
 agent-autoloop project goal-plan <项目> <授权哈希>
+agent-autoloop project code-validate <项目> <owner-test-request.json>
 agent-autoloop project answer <项目> <goal|acceptance|manager|budget> <答案.txt>
 agent-autoloop project prepare <项目> <配置.json>
 agent-autoloop project confirm <项目> <确认编号>
@@ -170,9 +170,7 @@ export default async function projectCommand([action, id, extra, last]: string[]
       try {
         if (!existsSync(key)) writeFileSync(key, randomBytes(32), { mode: 0o600, flag: "wx" });
         const source = { entry, actor: userInfo().username, id: proposal?.revision ?? randomUUID() };
-        // The project core consumes approved planning metadata in the integrated branch.
-        if (approval) (project.create as (c: Config, s: Source, a: ApprovedPlanning) => void)(config, source, approval);
-        else project.create(config, source);
+        project.create(config, source, approval);
       } finally {
         project.close();
       }
@@ -188,6 +186,8 @@ export default async function projectCommand([action, id, extra, last]: string[]
   const project = new Project(root);
   try {
     const state = project.state();
+    if (action === "code-validate")
+      return (await import("./source-review-command.ts")).codeValidationCommand(project, root, extra, last, show);
     if (action === "status") return show({ ...state, progress: summarize(state, root) });
     if (action === "progress") return show(summarize(state, root));
     if (action === "grant" || action === "input") {

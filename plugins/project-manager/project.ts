@@ -13,6 +13,12 @@ import {
   type IncidentKind,
 } from "./handoff.ts";
 import { validateWorkspace, type ProjectWorkspace } from "./project-workspace.ts";
+import {
+  captureCodeInputs,
+  codeReviewFiles,
+  type CodeValidationBinding,
+  type CodeValidationPreparation,
+} from "./source-review.ts";
 
 export type Route = {
   id: string;
@@ -54,7 +60,22 @@ export type Config = {
   direct?: boolean;
   directTriage?: boolean;
   workspace?: ProjectWorkspace;
+  /** Owner opt-in: independent review must cover real source differences and an owner-run validation record. */
+  sourceReview?: true;
   tokenBudgets?: Record<string, { limit: number; reserve: number }>;
+};
+export type ApprovedPlanning = {
+  route: Route;
+  result: Result;
+  at: string;
+  revision: string;
+  assignments: { id: string; route: string; reason: string }[];
+  caps: {
+    maxTasks: number;
+    maxTaskCalls: number;
+    pools: Record<string, number>;
+    tokenBudgets?: Config["tokenBudgets"];
+  };
 };
 type Revision = Pick<Task, "goal" | "outputs"> & { input?: string; regenerate?: string[]; dependencies?: string[] };
 export type Source = { entry: string; actor: string; id: string };
@@ -102,6 +123,7 @@ export type Attempt = {
   input: string;
   report?: string;
   reviewEvidence?: ReviewEvidence[];
+  codeReviewBinding?: string;
   launch?: "unconfirmed" | "started" | "not-started";
 };
 export type Incident = {
@@ -132,6 +154,8 @@ type State = {
   evidence?: string[];
   review?: boolean;
   confirmed?: boolean;
+  codeValidation?: CodeValidationBinding;
+  planningCaps?: ApprovedPlanning["caps"];
 };
 
 const PLAN = "@plan";
@@ -287,6 +311,16 @@ function checkConfig(c: Config) {
   }
   checkDependencies(c.tasks);
   validateWorkspace(c);
+  requireThat(
+    c.sourceReview === undefined ||
+      (c.sourceReview === true &&
+        !!c.workspace &&
+        !!c.reviewRoute &&
+        c.finalReview === true &&
+        c.humanAcceptance === true &&
+        c.routes.some((route) => route.id === c.reviewRoute && ["codex", "claude", "antigravity"].includes(route.use))),
+    "Source review requires pinned worktrees, a distinct file-capable read-only reviewer and human acceptance",
+  );
   for (const task of c.tasks) checkOutputs(task.outputs);
   const names = c.tasks.flatMap((t) => t.outputs.map((o) => o.name));
   requireThat(unique(names.map((name) => name.toLowerCase())), "每个交付文件只能由一张任务单负责");
@@ -417,6 +451,7 @@ function revise(s: State, task: Work, patch: Revision) {
           !patch.regenerate?.includes(o.name) && passes(o, reusable[o.name]) ? [[o.name, reusable[o.name]]] : [],
         ),
       );
+      if (s.config.sourceReview && s.config.workspace?.tasks.includes(item.id)) delete item.reuse;
     } else {
       delete item.reuse;
     }
@@ -435,6 +470,7 @@ function revise(s: State, task: Work, patch: Revision) {
   delete s.evidence;
   delete s.confirmed;
   delete s.review;
+  delete s.codeValidation;
   s.status = s.status === "planning" ? "planning" : "working";
 }
 
@@ -551,7 +587,9 @@ function evaluate(s: State) {
       kind: "acceptance",
       task: ACCEPT,
       question: "各项检查已通过，是否接受交付？",
-      evidence: Object.keys(files),
+      evidence: s.config.sourceReview
+        ? { files: Object.keys(files), codeValidation: s.codeValidation?.id, sourceBinding: s.codeValidation?.sha256 }
+        : Object.keys(files),
       options: [
         { id: "accept", quality: "接受当前交付", calls: 0 },
         { id: "revise", quality: "保留证据并修改相关任务", calls: 1 },
@@ -572,7 +610,9 @@ function evaluate(s: State) {
 
 export class Project {
   db: DatabaseSync;
+  private readonly root: string;
   constructor(root: string) {
+    this.root = root;
     mkdirSync(root, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(root, "project.db"));
     this.db.exec(
@@ -582,12 +622,65 @@ export class Project {
   close() {
     this.db.close();
   }
-  create(config: Config, source: Source) {
+  create(config: Config, source: Source, planning?: ApprovedPlanning) {
     checkConfig(config);
+    if (planning) {
+      requireThat(
+        !config.direct &&
+          planning.revision === source.id &&
+          /^[a-f0-9]{64}$/.test(planning.revision) &&
+          planning.result.outcome === "done" &&
+          JSON.stringify(planning.route) === JSON.stringify(config.routes.find((r) => r.id === config.manager)) &&
+          !Number.isNaN(Date.parse(planning.at)) &&
+          Array.isArray(planning.assignments) &&
+          planning.assignments.length === config.tasks.length &&
+          unique(planning.assignments.map((a) => a.id)) &&
+          planning.assignments.every(
+            (a) =>
+              words(a.reason) &&
+              a.route !== config.reviewRoute &&
+              config.routes.some((r) => r.id === a.route) &&
+              config.tasks.some((t) => t.id === a.id && t.allowedRoutes?.includes(a.route)),
+          ),
+        "Pre-approved planning receipt does not match the authorized project configuration",
+      );
+      const { caps } = planning;
+      requireThat(
+        caps &&
+          positive(caps.maxTasks) &&
+          config.tasks.length <= caps.maxTasks &&
+          positive(caps.maxTaskCalls) &&
+          config.tasks.every((t) => (t.maxCalls ?? 2) <= caps.maxTaskCalls) &&
+          Object.keys(config.pools).length === Object.keys(caps.pools).length &&
+          Object.entries(config.pools).every(([pool, n]) => positive(caps.pools[pool]) && n <= caps.pools[pool]) &&
+          JSON.stringify(config.tokenBudgets ?? {}) === JSON.stringify(caps.tokenBudgets ?? {}),
+        "Project exceeds the owner planning caps",
+      );
+      const required: Record<string, number> = { [planning.route.pool]: 1 };
+      const reserve = (id: string, n: number) => {
+        required[id] = (required[id] ?? 0) + n;
+      };
+      for (const a of planning.assignments)
+        reserve(
+          config.routes.find((r) => r.id === a.route)!.pool,
+          config.tasks.find((t) => t.id === a.id)!.maxCalls ?? 2,
+        );
+      if (config.finalReview)
+        reserve(config.routes.find((r) => r.id === (config.reviewRoute ?? config.manager))!.pool, 1);
+      requireThat(
+        Object.entries(required).every(
+          ([pool, count]) =>
+            count <= config.pools[pool] &&
+            (!config.tokenBudgets?.[pool] ||
+              count * config.tokenBudgets[pool].reserve <= config.tokenBudgets[pool].limit),
+        ),
+        "Approved budget cannot cover the planned initial tasks, planning and review",
+      );
+    }
     const s: State = {
       config,
       inputs: [],
-      status: config.direct ? "working" : "planning",
+      status: config.direct || planning ? "working" : "planning",
       attempts: [],
       approvals: [],
       incidents: [],
@@ -599,7 +692,52 @@ export class Project {
         versions: [{ version: 1, goal: task.goal, outputs: task.outputs }],
       })),
     };
-    sourceInput(s, source, "start", { version: 1 });
+    if (planning) {
+      s.planningCaps = planning.caps;
+      for (const task of s.tasks) {
+        const a = planning.assignments.find((item) => item.id === task.id)!;
+        task.route = a.route;
+        task.reason = a.reason.slice(0, 500);
+      }
+      s.attempts.push({
+        run: 1,
+        task: PLAN,
+        version: 1,
+        route: planning.route,
+        reason: "Owner-approved goal decomposition",
+        outputs: [],
+        status: "done",
+        launch: "started",
+        at: planning.at,
+        finished: new Date().toISOString(),
+        result: planning.result,
+        dependencyVersions: {},
+        goal: config.goal,
+        input: JSON.stringify({ revision: planning.revision, assignments: planning.assignments }),
+        report: "Goal proposal approved; planning already accounted for",
+      });
+      const totals = tally(s);
+      for (const pool of Object.values(totals))
+        requireThat(
+          pool.spent <= pool.limit && (!pool.tokenBudget || pool.tokenBudget.spent <= pool.tokenBudget.limit),
+          "Planning already exceeded approved budget",
+        );
+      const needed: Record<string, number> = {};
+      const add = (id: string, n: number) => {
+        needed[id] = (needed[id] ?? 0) + n;
+      };
+      for (const task of s.tasks) add(route(s, task.route!).pool, task.maxCalls ?? 2);
+      if (config.finalReview) add(route(s, roleRoute(s, FINAL)).pool, 1);
+      for (const [id, count] of Object.entries(needed)) {
+        const pool = totals[id];
+        requireThat(
+          pool.spent + count <= pool.limit &&
+            (!pool.tokenBudget || pool.tokenBudget.spent + count * pool.tokenBudget.reserve <= pool.tokenBudget.limit),
+          "Actual pre-planning usage left insufficient approved budget for the configured work and review",
+        );
+      }
+    }
+    sourceInput(s, source, "start", { version: 1, ...(planning && { data: { planningRevision: planning.revision } }) });
     this.db.prepare("INSERT INTO project VALUES (1, ?)").run(JSON.stringify(s));
   }
   static validate(config: Config) {
@@ -630,12 +768,84 @@ export class Project {
   }
   state() {
     const s = this.read();
-    return { ...s, budget: tally(s), dispatch: diagnose(s) };
+    return {
+      ...s,
+      budget: tally(s),
+      dispatch: diagnose(s),
+      ...(s.config.sourceReview && {
+        codeReviewGate: {
+          status:
+            s.status === "accepted"
+              ? "snapshot-accepted"
+              : s.codeValidation
+                ? "validation-registered"
+                : s.tasks.every((t) => t.accepted)
+                  ? "awaiting-owner-combined-validation"
+                  : "awaiting-task-worktrees",
+          validationId: s.codeValidation?.id,
+          sourceBinding: s.codeValidation?.sha256,
+        },
+      }),
+    };
+  }
+  prepareCodeValidation(checkout: string, expectedHead: string, argv: string[]): CodeValidationPreparation {
+    const s = this.read();
+    requireThat(
+      s.config.sourceReview &&
+        s.tasks.every((t) => t.accepted && !t.cancelled && !hold(s, t.id)) &&
+        !s.attempts.some((a) => a.status !== "done"),
+      "Code validation requires finished current coding tasks and no active review",
+    );
+    return captureCodeInputs(this.root, s.config, s.tasks, s.attempts, checkout, expectedHead, argv);
+  }
+  registerCodeValidation(source: Source, preparation: CodeValidationPreparation, id: string) {
+    this.change((s) => {
+      requireThat(
+        s.config.sourceReview &&
+          s.tasks.every((t) => t.accepted && !t.cancelled && !hold(s, t.id)) &&
+          !s.attempts.some((a) => a.status !== "done"),
+        "Current coding tasks must be finished before recording integration evidence",
+      );
+      if (!sourceInput(s, source, "code-validation", { data: { id, sha256: preparation.sha256 } })) return;
+      const binding = { ...preparation, id };
+      codeReviewFiles(this.root, s.config, s.tasks, s.attempts, binding);
+      s.codeValidation = binding;
+      for (const approval of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision))
+        approval.decision = "superseded";
+      delete s.confirmed;
+      delete s.review;
+      delete s.delivery;
+      delete s.evidence;
+      s.managerRetry = {
+        reason: "Source/validation evidence registered",
+        change: "Review the exact saved code candidate",
+      };
+      s.status = "working";
+    });
+  }
+  private invalidateCodeReview(s: State) {
+    delete s.codeValidation;
+    delete s.confirmed;
+    delete s.review;
+    delete s.delivery;
+    delete s.evidence;
+    s.managerRetry = {
+      reason: "Source or validation changed",
+      change: "Owner must register fresh combined validation",
+    };
+    for (const approval of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision))
+      approval.decision = "superseded";
+    s.status = "working";
   }
   addTask(source: Source, task: Task, routeId: string) {
     this.change((s) => {
       if (!sourceInput(s, source, "add-task", { data: { task, routeId } })) return;
       requireThat(!s.config.direct && s.status !== "planning", "Cannot add tasks before planning or in direct mode");
+      if (s.planningCaps)
+        requireThat(
+          s.tasks.length < s.planningCaps.maxTasks && (task.maxCalls ?? 2) <= s.planningCaps.maxTaskCalls,
+          "New task exceeds owner-approved planning caps",
+        );
       const selected = route(s, routeId);
       requireThat(selected.id !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
       requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
@@ -655,6 +865,7 @@ export class Project {
       delete s.confirmed;
       delete s.delivery;
       delete s.evidence;
+      delete s.codeValidation;
       s.status = "working";
       evaluate(s);
     });
@@ -714,11 +925,27 @@ export class Project {
     });
   }
   decide(source: Source, id: number, decision: string) {
-    this.change((s) => {
+    const fresh = this.change((s) => {
       const approval = s.approvals.find((a) => a.id === id);
       requireThat(approval && approval.options.some((o) => o.id === decision), "审批编号或决定无效");
       if (!sourceInput(s, source, "decision", { task: approval.task, data: { id, decision } })) return;
       requireThat(!approval.decision, "此审批已结束");
+      if (decision === "accept" && s.config.sourceReview) {
+        try {
+          const binding = s.codeValidation;
+          requireThat(
+            binding &&
+              s.review === true &&
+              s.attempts.findLast((a) => a.task === FINAL)?.codeReviewBinding === binding.sha256,
+            "No matching code review",
+          );
+          codeReviewFiles(this.root, s.config, s.tasks, s.attempts, binding);
+        } catch {
+          s.inputs.pop();
+          this.invalidateCodeReview(s);
+          return false;
+        }
+      }
       approval.decision = decision;
       if (decision === "increase") {
         const selected = route(s, roleRoute(s, approval.task));
@@ -731,8 +958,22 @@ export class Project {
         const shortage = this.shortage(s, selected, approval.task);
         if (dimension === "tokens") {
           requireThat(s.config.tokenBudgets?.[pool], "Token budget no longer exists");
-          s.config.tokenBudgets[pool].limit += Math.min(deficit, Math.max(0, shortage.tokenDeficit));
-        } else s.config.pools[pool] += Math.min(deficit, Math.max(0, shortage.deficit));
+          const increase = Math.min(deficit, Math.max(0, shortage.tokenDeficit));
+          if (s.planningCaps)
+            requireThat(
+              s.config.tokenBudgets[pool].limit + increase <= (s.planningCaps.tokenBudgets?.[pool]?.limit ?? 0),
+              "Token increase exceeds owner-approved project ceiling; a new authorization is required",
+            );
+          s.config.tokenBudgets[pool].limit += increase;
+        } else {
+          const increase = Math.min(deficit, Math.max(0, shortage.deficit));
+          if (s.planningCaps)
+            requireThat(
+              s.config.pools[pool] + increase <= s.planningCaps.pools[pool],
+              "Call increase exceeds owner-approved project ceiling; a new authorization is required",
+            );
+          s.config.pools[pool] += increase;
+        }
       }
       const task = s.tasks.find((t) => t.id === approval.task);
       if (decision === "pause" && task) task.paused = true;
@@ -760,6 +1001,10 @@ export class Project {
       if (decision === "revise" && approval.kind === "quality") this.resumeAfterRevise(s, approval, task);
       if (decision !== "pause") evaluate(s);
     });
+    requireThat(
+      fresh !== false,
+      "Source/validation evidence changed; register a fresh validation and repeat review before accepting",
+    );
   }
   control(
     source: Source,
@@ -1074,6 +1319,16 @@ export class Project {
         return attempt;
       }
       const selected = route(s, roleRoute(s, id));
+      let codeFiles: Record<string, string> | undefined;
+      if (id === FINAL && s.config.sourceReview) {
+        if (!s.codeValidation) return;
+        try {
+          codeFiles = codeReviewFiles(this.root, s.config, s.tasks, s.attempts, s.codeValidation);
+        } catch {
+          this.invalidateCodeReview(s);
+          return;
+        }
+      }
       if (!task && !this.reserve(s, selected, id)) return;
       const version = task?.version ?? (id === FINAL ? this.finalVersion(s) : 1);
       const deps = s.tasks.filter((t) =>
@@ -1090,6 +1345,7 @@ export class Project {
         outputs: task?.outputs.filter((o) => !passes(o, task!.reuse?.[o.name])) ?? [],
         dependencyVersions: Object.fromEntries(deps.map((d) => [d.id, d.version])),
         goal: task?.goal ?? s.config.goal,
+        ...(codeFiles && { codeReviewBinding: s.codeValidation!.sha256 }),
         input: task
           ? JSON.stringify(
               executorPacket({
@@ -1106,7 +1362,10 @@ export class Project {
             ? JSON.stringify(
                 reviewPacket({
                   preserveFull: selected.use !== "command" || s.config.reviewRoute !== undefined,
-                  artifacts: Object.assign({}, ...deps.map((d) => d.accepted)) as Record<string, string>,
+                  artifacts: Object.assign({}, ...deps.map((d) => d.accepted), codeFiles ?? {}) as Record<
+                    string,
+                    string
+                  >,
                   tasks: s.tasks.map((item) => upstreamSummary(s, item)),
                   plan: planSummary(s),
                   incidents: s.incidents.filter((item) => item.status !== "resolved"),
@@ -1407,7 +1666,20 @@ export class Project {
       } else if (a.task === FINAL) {
         if (a.version !== this.finalVersion(s)) return;
         const strict = s.config.reviewRoute !== undefined;
-        const accepted = Object.assign({}, ...s.tasks.map((t) => t.accepted ?? {})) as Record<string, string>;
+        let codeFiles: Record<string, string> | undefined;
+        if (s.config.sourceReview) {
+          try {
+            requireThat(s.codeValidation && a.codeReviewBinding === s.codeValidation.sha256, "Stale code review");
+            codeFiles = codeReviewFiles(this.root, s.config, s.tasks, s.attempts, s.codeValidation);
+          } catch {
+            this.invalidateCodeReview(s);
+            return;
+          }
+        }
+        const accepted = Object.assign({}, ...s.tasks.map((t) => t.accepted ?? {}), codeFiles ?? {}) as Record<
+          string,
+          string
+        >;
         const proof = strict ? checkedReviewEvidence(accepted, body.evidence) : undefined;
         s.review =
           result.outcome === "done" &&
