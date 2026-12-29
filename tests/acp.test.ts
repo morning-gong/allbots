@@ -18,7 +18,7 @@
 // quotes and names no cause. An agent with no command line doesn't say what's missing.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -406,6 +406,72 @@ test("ACP doesn't take a link that goes nowhere for a new file in the folder", (
   assert.equal(edit(join(work, "new-folder", "new-file.txt")), "once", "in a new folder too");
   assert.equal(edit(join(work, "dangling"), "full"), "once", "full doesn't look at paths");
 });
+test("ACP rejects a malformed or unavailable edit path while preserving normal edit permission", () => {
+  const options = [
+    { optionId: "once", kind: "allow_once" },
+    { optionId: "no", kind: "reject_once" },
+  ];
+  const edit = (cwd: string, locations: unknown) =>
+    permission({ access: "edit", cwd }, { options, toolCall: { kind: "edit", locations } });
+  const inside = [{ path: join(home, "future", "new.txt") }];
+  assert.equal(edit(home, inside).optionId, "once");
+  assert.equal(edit(home, [null]).optionId, "no");
+  assert.equal(edit(home, { length: 1, 0: inside[0] }).optionId, "no");
+  assert.equal(edit(home, [{ path: join(home, "bad\0path") }]).optionId, "no");
+  assert.equal(edit(join(home, "missing-workspace"), inside).optionId, "no");
+  const file = join(home, "plain-file-not-directory");
+  writeFileSync(file, "");
+  assert.equal(edit(home, [{ path: join(file, "new.txt") }]).optionId, "no");
+  assert.equal(edit(home, [{ path: file }]).optionId, "once");
+});
+
+test(
+  "ACP rejects an unavailable Windows drive without aborting the running session",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const absent = Array.from({ length: 26 }, (_, index) => `${String.fromCharCode(90 - index)}:\\`).find(
+      (root) => !existsSync(root),
+    );
+    if (!absent) return t.skip("all drive roots exist; no unmounted drive fixture");
+    const result = await launch(
+      "unmounted-drive",
+      `on['session/prompt'] = async (m) => {
+      const rejected = await ask({ toolCallId: 'bad', kind: 'edit', locations: [{ path: ${JSON.stringify(join(absent, "absent.txt"))} }] });
+      const allowed = await ask({ toolCallId: 'valid', kind: 'edit', locations: [{ path: ${JSON.stringify(join(home, "local.txt"))} }] });
+      say(rejected.outcome.optionId + ' ' + allowed.outcome.optionId);
+      send({ id: m.id, result: { stopReason: 'end_turn' } });
+    };`,
+      null,
+      undefined,
+      "edit",
+    );
+    assert.equal(result.code, 0, result.err);
+    assert.equal(acp.read(result.out, result.code, result.err).text, "reject allow");
+  },
+);
+
+test(
+  "ACP rejects an escaping Windows directory junction without symbolic-link privilege",
+  { skip: process.platform !== "win32" },
+  () => {
+    const work = join(home, "junction-work");
+    const outside = join(home, "junction-outside");
+    mkdirSync(work);
+    mkdirSync(outside);
+    symlinkSync(outside, join(work, "escape"), "junction");
+    const options = [
+      { optionId: "once", kind: "allow_once" },
+      { optionId: "no", kind: "reject_once" },
+    ];
+    const edit = (path: string) =>
+      permission({ access: "edit", cwd: work }, { options, toolCall: { kind: "edit", locations: [{ path }] } })
+        .optionId;
+    assert.equal(edit(join(work, "escape", "new.txt")), "no");
+    assert.equal(edit(join(work, "escape")), "no");
+    assert.equal(edit(join(work, "inside.txt")), "once");
+  },
+);
+
 test("ACP judges a permission on all that's been said of the tool call, the request's own fields first", async () => {
   const inside = join(home, "inside.txt");
   const outside = join(tmpdir(), "outside.txt");

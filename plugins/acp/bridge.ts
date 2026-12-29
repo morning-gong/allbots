@@ -1,7 +1,7 @@
 // A turn run over the Agent Client Protocol: a process of its own that talks to the ACP agent on stdio and prints what
 // the worker's adapter reads, one JSON object per line.
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { commandLine } from "../../host/command.ts";
 import { eachLine } from "../../host/lines.ts";
@@ -11,39 +11,67 @@ import type { Turn } from "../../worker/agents.ts";
 /** The agent said no, as opposed to going away, saying nothing, or having what was asked for in use. */
 class Refused extends Error {}
 
-const isLink = (file: string) => {
-  try {
-    return lstatSync(file).isSymbolicLink();
-  } catch {
-    return false;
-  }
-};
+const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
 /**
  * Where a path really is, though it may not be there yet; null if it goes through a link with nothing at the end of it.
  * Writing through one creates what it points at, so it can't count as a new file where the link is.
  */
 function resolved(file: string): string | null {
-  if (existsSync(file)) return realpathSync(file);
-  const folder = resolved(dirname(file));
+  try {
+    lstatSync(file);
+    // A present link, even a dangling one, isn't a proposed new file. Failure to resolve it is a refusal.
+    try {
+      return realpathSync(file);
+    } catch {
+      return null;
+    }
+  } catch (error) {
+    if (!missing(error)) return null;
+  }
+  const parent = dirname(file);
+  if (parent === file) return null; // An unmounted Windows drive/UNC root has no existing ancestor.
+  const folder = resolved(parent);
   if (folder === null) return null;
+  try {
+    if (!lstatSync(folder).isDirectory()) return null;
+  } catch (error) {
+    if (!missing(error)) return null;
+  }
   const path = resolve(folder, basename(file));
-  return isLink(path) ? null : path;
+  try {
+    if (lstatSync(path).isSymbolicLink()) return null;
+  } catch (error) {
+    if (!missing(error)) return null;
+  }
+  return path;
 }
 
 export function permission(turn: Pick<Turn, "access" | "cwd">, params: any) {
   const tool = params.toolCall ?? {};
   const inside = (location: any) => {
-    if (typeof location.path !== "string" || !isAbsolute(location.path)) return false;
-    const target = resolved(location.path);
-    if (target === null) return false;
-    const path = relative(realpathSync(turn.cwd), target);
-    return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+    if (typeof location?.path !== "string" || !isAbsolute(location.path)) return false;
+    try {
+      const target = resolved(location.path);
+      if (target === null) return false;
+      const path = relative(realpathSync(turn.cwd), target);
+      return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+    } catch {
+      return false;
+    }
   };
   const editsInside =
-    turn.access === "edit" && tool.kind === "edit" && tool.locations?.length > 0 && tool.locations.every(inside);
+    turn.access === "edit" &&
+    tool.kind === "edit" &&
+    Array.isArray(tool.locations) &&
+    tool.locations.length > 0 &&
+    tool.locations.every(inside);
   const allowed = turn.access === "full" || tool.kind === "read" || tool.kind === "search" || editsInside;
-  const option = params.options?.find((option: any) => option.kind === (allowed ? "allow_once" : "reject_once"));
+  const option =
+    Array.isArray(params.options) &&
+    params.options.find(
+      (option: any) => typeof option?.optionId === "string" && option.kind === (allowed ? "allow_once" : "reject_once"),
+    );
   return option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" };
 }
 

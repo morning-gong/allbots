@@ -4,7 +4,7 @@
 // Reviewers by agent are listed with no account trusted to declare one, or a model or depth becomes a command option.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -74,14 +74,27 @@ test("release scope compares the entire healthy-live range and both sides of ren
 test("executable or symlink documents and unknown history always need release", () => {
   for (const mode of ["executable", "symlink"]) {
     git("reset", "--hard", base);
+    let head: string;
     if (mode === "executable") {
       chmodSync(join(root, "docs/a.md"), 0o755);
       git("update-index", "--chmod=+x", "docs/a.md");
+      head = commit();
+      assert.match(git("ls-tree", head, "docs/a.md"), /^100755 blob /);
     } else {
-      rmSync(join(root, "docs/a.md"));
-      symlinkSync("../app.ts", join(root, "docs/a.md"));
+      // The release decision reads committed Git modes, not local filesystem links. Build a real 120000 Git tree
+      // entry even in Windows accounts unable to materialize a symbolic link. Don't restage the worktree.
+      const target = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd: root,
+        encoding: "utf8",
+        input: "../app.ts",
+      }).trim();
+      git("update-index", "--cacheinfo", `120000,${target},docs/a.md`);
+      git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "symlink object");
+      head = git("rev-parse", "HEAD");
+      assert.match(git("ls-tree", head, "docs/a.md"), /^120000 blob /);
+      assert.equal(git("cat-file", "blob", `${head}:docs/a.md`), "../app.ts");
     }
-    assert.equal(releaseRequired(root, base, commit(), config.internal), true);
+    assert.equal(releaseRequired(root, base, head, config.internal), true);
   }
   assert.equal(releaseRequired(root, "0".repeat(40), base, config.internal), true);
   git("reset", "--hard", base);
