@@ -14,7 +14,7 @@ import { catalog, explicitModel } from "../workbuddy/agent.ts";
 import { extractPayload } from "./handoff.ts";
 import { Project, type Attempt, type Config, type Route } from "./project.ts";
 import { stageContext } from "./context.ts";
-import { recoverAttempt } from "./recovery.ts";
+import { inspectAttempt } from "./recovery.ts";
 import { codingInstructions, editingWorkspace } from "./project-workspace.ts";
 
 export function resolveRoutes(config: Config) {
@@ -247,8 +247,9 @@ export function scheduler(project: Project, root: string, beforeReceipt?: (run: 
     for (const a of project.state().attempts.filter((item) => item.status === "unknown")) {
       const dir = join(root, "runs", `${a.run}-1`);
       try {
-        const receipt = await recoverAttempt(dir, a, payload);
+        const { receipt, observation } = await inspectAttempt(dir, a, payload);
         if (receipt) project.receive(a.run, receipt.result, receipt.payload, receipt.launch);
+        else if (observation) project.uncertain(a.run, observation.result, observation.launch);
       } catch {
         // The attempt remains reserved until there is authoritative evidence or a recorded decision.
       }
@@ -268,18 +269,13 @@ export function scheduler(project: Project, root: string, beforeReceipt?: (run: 
           const attempt = project.state().attempts.find((item) => item.run === run);
           if (!attempt) throw new Error("Project attempt not registered");
           if (attempt.status === "done") return undefined;
-          const receipt = await recoverAttempt(join(root, "runs", run + "-1"), attempt, payload, {
+          const { receipt, observation } = await inspectAttempt(join(root, "runs", run + "-1"), attempt, payload, {
             result,
             launch: evidence.launch,
             uncertain: evidence.uncertain,
           });
           if (receipt) project.receive(run, receipt.result, receipt.payload, receipt.launch);
-          else
-            project.uncertain(run, {
-              ...result,
-              outcome: "failed",
-              error: result.error ?? "CLI receipt remains unconfirmed",
-            });
+          else if (observation) project.uncertain(run, observation.result, observation.launch);
           return undefined;
         },
       },

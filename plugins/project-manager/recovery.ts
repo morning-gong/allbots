@@ -36,17 +36,24 @@ export type LiveReceipt = {
   uncertain: boolean;
 };
 export type TerminalReceipt = NormalizedReceipt & { launch: "started" | "not-started" };
+export type AttemptObservation = {
+  result: Result;
+  launch: "started" | "unconfirmed";
+};
+export type AttemptInspection =
+  { receipt: TerminalReceipt; observation?: never } | { receipt?: never; observation?: AttemptObservation };
 
-export async function recoverAttempt(
+export async function inspectAttempt(
   dir: string,
   attempt: RecoveryAttempt,
   decode: (text: string) => unknown,
   live?: LiveReceipt,
-): Promise<TerminalReceipt | undefined> {
+): Promise<AttemptInspection> {
   const exitPath = join(dir, "exit-1");
+  const stdoutPath = join(dir, "stdout-1.log");
   const marker = boundedText(exitPath, 32)?.trim() ?? "";
   const code = /^-?\d+$/.test(marker) && Number.isSafeInteger(Number(marker)) ? Number(marker) : null;
-  const stdout = boundedText(join(dir, "stdout-1.log"), 2 * 1024 * 1024);
+  const stdout = boundedText(stdoutPath, 2 * 1024 * 1024);
   let seen: Reading = {};
   if (stdout !== undefined) {
     try {
@@ -69,13 +76,30 @@ export async function recoverAttempt(
   const usage = mergeUsage(live?.result.usage, freshReadingUsage(seen));
   const details = { session: seen.session ?? live?.result.session, usage };
   const known = live && !live.uncertain ? live : undefined;
-  function terminal(
-    result: Result,
-    value?: unknown,
-    launch: TerminalReceipt["launch"] = "started",
-  ): TerminalReceipt | undefined {
+  // Process existence or exit alone does not establish provider execution. But explicit adapter/live start
+  // evidence is authoritative even when the payload or session ID is missing.
+  const confirmed = seen.started || seen.finished || live?.launch === "started";
+  const observed = !!(
+    live ||
+    confirmed ||
+    details.session ||
+    usage ||
+    existsSync(exitPath) ||
+    existsSync(stdoutPath) ||
+    existsSync(join(dir, "command-1.json")) ||
+    existsSync(join(dir, "command-1.sh"))
+  );
+  const nonterminal: AttemptInspection = observed
+    ? {
+        observation: {
+          launch: confirmed ? "started" : "unconfirmed",
+          result: { outcome: "failed", error: live?.result.error ?? "CLI receipt remains unconfirmed", ...details },
+        },
+      }
+    : {};
+  function terminal(result: Result, value?: unknown, launch: TerminalReceipt["launch"] = "started"): AttemptInspection {
     const receipt = normalizeReceipt(attempt, { ...result, ...details }, value);
-    return receipt && { ...receipt, launch };
+    return receipt ? { receipt: { ...receipt, launch } } : nonterminal;
   }
   if (known?.result.outcome === "cancelled")
     return terminal(known.result, undefined, known.launch === "not-started" ? "not-started" : "started");
@@ -101,4 +125,14 @@ export async function recoverAttempt(
   if (known?.result.outcome === "failed" && !existsSync(exitPath)) return terminal(known.result, payload); // confirmed local stop without an exit marker
   // Exit zero says that the process stopped, not which task result it produced. A worker may also have
   // assembled a misleading response from truncated stdout. Preserve the original reservation in both cases.
+  return nonterminal;
+}
+
+export async function recoverAttempt(
+  dir: string,
+  attempt: RecoveryAttempt,
+  decode: (text: string) => unknown,
+  live?: LiveReceipt,
+): Promise<TerminalReceipt | undefined> {
+  return (await inspectAttempt(dir, attempt, decode, live)).receipt;
 }
