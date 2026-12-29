@@ -109,6 +109,67 @@ test("token shortage has correct units and does not offer increases beyond the o
     assert.doesNotMatch(message, new RegExp(`审批 ${a.id} increase`));
   }));
 
+test("missing and partial usage retain budget, while explicit zero remains measured", () =>
+  fixture((p, root) => {
+    const c: Config = {
+      ...config(),
+      direct: true,
+      pools: { p: 5 },
+      tasks: [task("one")],
+      tokenBudgets: { p: { limit: 100, reserve: 100 } },
+    };
+    p.create(c, owner("start"));
+    const first = p.claim()!;
+    p.receive(first.run, { outcome: "done" }, { artifact: { "one.txt": "ok" } }, "started");
+    const ledger = p.state().budget.p;
+    assert.equal(ledger.inputTokens!.reported, null);
+    assert.equal(ledger.inputTokens!.unknownAttempts, 1);
+    assert.equal(ledger.reportedUsd!.reported, null);
+    assert.equal(ledger.tokenBudget!.spent, 100);
+    p.ask(owner("question"), "Can I run another turn?");
+    assert.equal(p.claim(), undefined);
+    assert.match(progressText(summarize(p.state(), root)), /不能按零释放/);
+  }));
+
+test("normal and owner-reconciled contradictory success keep the same reservation; a correct receipt settles once", () =>
+  fixture((p) => {
+    const c: Config = { ...config(), direct: true, pools: { p: 2 }, tokenBudgets: { p: { limit: 200, reserve: 100 } } };
+    p.create(c, owner("start"));
+    const first = p.claim()!;
+    const mixed = {
+      artifact: { "one.txt": "ok" },
+      blocked: true,
+      kind: "permission",
+      report: "contradiction",
+      tried: "read",
+      suggest: "confirm",
+    };
+    const done = { outcome: "done" as const, session: "actual-session" };
+    p.receive(first.run, done, mixed, "started");
+    assert.equal(p.state().attempts[0].status, "unknown");
+    assert.equal(p.state().budget.p.reserved, 1);
+    assert.equal(p.state().tasks[0].accepted, undefined);
+    assert.throws(() =>
+      p.receive(first.run, done, mixed, "started", { source: owner("bad"), evidence: "conflicting report" }),
+    );
+    assert.throws(() =>
+      p.receive(first.run, { outcome: "done", session: "another" }, { artifact: { "one.txt": "ok" } }, "started", {
+        source: owner("alien"),
+        evidence: "wrong session",
+      }),
+    );
+    const clean = { artifact: { "one.txt": "ok" } };
+    const proof = { source: owner("manual"), evidence: "checked original session and result" };
+    const measured = { ...done, usage: { input: 0, output: 0, cost: 0 } };
+    p.receive(first.run, measured, clean, "started", proof);
+    p.receive(first.run, measured, clean, "started", proof);
+    assert.equal(p.state().budget.p.spent, 1);
+    assert.equal(p.state().budget.p.tokenBudget!.spent, 0);
+    assert.equal(p.state().budget.p.reportedUsd!.reported, 0);
+    assert.equal(p.state().status, "accepted");
+    assert.throws(() => p.receive(first.run, measured, { artifact: { "one.txt": "another" } }, "started", proof));
+  }));
+
 test("successful manager replanning retires its old failure and never dispatches executor triage for it", () =>
   fixture((p) => {
     const c = { ...config(), pools: { p: 8 } };
@@ -178,7 +239,12 @@ test("waiting for combined code validation is an owner action, not a manager-ans
     const cwd = isolatedCwd(repository, join(root, "runs", running.run + "-1"), base);
     writeFileSync(join(cwd, "code.txt"), "changed\n");
     const earlier = fingerprintOf(summarize(p.state(), root));
-    finish(p, running.run, "one");
+    p.receive(
+      running.run,
+      { outcome: "done" },
+      { artifact: { "one.txt": "ok" }, report: "complete from the isolated checkout" },
+      "started",
+    );
     const view = summarize(p.state(), root);
     assert.equal(view.nextActions[0].kind, "owner-code-validation");
     assert.match(progressText(view), /code-validate/);

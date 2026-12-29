@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
 import { privateDirectory } from "../../host/files.ts";
 import type { Job } from "../../protocol/job.ts";
-import type { Result } from "../../protocol/validate.ts";
+import { chargedTokens, type Result } from "../../protocol/validate.ts";
 import { createWorker } from "../../worker/worker.ts";
 import { extractPayload } from "./handoff.ts";
 import { questionnaire, readDraft, withIntakeLock } from "./intake.ts";
@@ -255,12 +255,7 @@ function seal(e: GoalEnvelope, authorization: string, at: string, result: Result
     );
     const cap = e.tokenBudgets?.[pool];
     if (cap) {
-      const used =
-        pool === manager.pool
-          ? result.usage?.input !== undefined && result.usage?.output !== undefined
-            ? result.usage.input + result.usage.output
-            : Math.max(cap.reserve, (result.usage?.input ?? 0) + (result.usage?.output ?? 0))
-          : 0;
+      const used = pool === manager.pool ? chargedTokens(result.usage, cap.reserve) : 0;
       requireThat(
         used + (needed[pool] - (pool === manager.pool ? 1 : 0)) * cap.reserve <= cap.limit,
         "Proposed tasks exceed registered Token reservation budget",
@@ -410,7 +405,9 @@ function finish(root: string, authorization: string, result: Result, value: unkn
         ...d,
         state: "failed",
         result,
-        error: "Planning failed; this authorization cannot be replayed",
+        error:
+          "Planning failed; this authorization cannot be replayed" +
+          (result.error ? `: ${result.error.slice(0, 400)}` : ""),
       };
       save(root, next);
       return next;
@@ -477,7 +474,8 @@ export async function planGoal(root: string, authorization: string) {
   }
   try {
     const available = await capability(route);
-    if (!available.available) return view(finish(root, authorization, { outcome: "failed" }, undefined), root);
+    if (!available.available)
+      return view(finish(root, authorization, { outcome: "failed", error: available.reason }, undefined), root);
     const cwd = join(area, "workspace");
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
     const job: Job = {
@@ -503,14 +501,10 @@ export async function planGoal(root: string, authorization: string) {
             join(runs, "1-1"),
             { task: "@plan", route, input: "{}" },
             extractPayload,
+            { result, launch: evidence.launch, uncertain: evidence.uncertain },
           );
-          finish(
-            root,
-            authorization,
-            recovered?.result.outcome === "failed" ? recovered.result : result,
-            recovered?.payload ?? extractPayload(evidence.text),
-            evidence.uncertain && !recovered,
-          );
+          if (recovered) finish(root, authorization, recovered.result, recovered.payload);
+          else finish(root, authorization, { ...result, outcome: "nothing" }, undefined, true);
           settled = true;
           return undefined;
         },
