@@ -61,7 +61,7 @@ node bin/agent-autoloop.ts project gmail watch library-drill
 | 第一行 `修改 checkin 1`，后续正文为修订 JSON | 使用当前任务版本。JSON 格式与本说明中的 `patch` 一致，旧版本进入冲突审批。 |
 | `idea <想法>` | 在项目额度内请求经理分析新想法。 |
 | `suggest <任务编号> <当前版本> <建议>` | 保存针对准确任务版本的建议，不保证运行中的模型已读取。 |
-| `idea-decision <@idea:n> <准确提案SHA256> <选项>` | 从当前进度复制完整决策命令；先用本地 `status` 检查完整提案，普通审批不能代替此项。 |
+| `idea-decision <@idea:n> <准确提案SHA256> <选项>` | 从当前进度复制允许邮件回复的完整决策命令；先用本地 `status` 检查完整提案，普通审批不能代替此项。编码新增只能本机 `idea-code-adopt` 授权，邮件可关闭但不能采纳。 |
 
 在修改、审批选项或任务状态出现实质变化时，监听器发送进度摘要。回复正文放在引用历史上方，引用历史和转发内容不产生新授权。普通提问与动态想法是独立入口；项目修改由命令解析和版本检查处理。发送回执丢失时，程序先用固定邮件编号在「已发送」核查，待核实的邮件在 `sync` 输出中可见。详见[Gmail 动态想法协议](../../docs/project-idea-gmail.md)。
 
@@ -191,6 +191,6 @@ To require an independent review of actual Git differences and an owner-run inte
 
 ### 动态想法、冲突与模型路线
 
-- [动态协作](../../docs/dynamic-collaboration.md)：授权入口的 `kind: "idea"`（`mode: "manager"` 或 `mode: "suggestion"`），用 `kind: "idea-decision"` 的当前提案哈希确认变更；未经明确有界 `autoAdd` 策略不能自动新增任务。自动新增仅限允许路线上的独立文本任务，不授予动态编码权限。建议的读取机会不是厂商实时采纳的证明。
+- [动态协作](../../docs/dynamic-collaboration.md)：授权入口的 `kind: "idea"`（`mode: "manager"` 或 `mode: "suggestion"`），可用 `priority`（0–10，默认 0）调整意图分析队列；用 `kind: "idea-decision"` 的当前提案哈希确认普通变更。自动新增仅限明确有界 `autoAdd` 策略允许的独立文本任务。新增编码任务只针对已有固定 workspace、独立源码复核及人工验收的项目，原本机负责人须另用 `project idea-code-adopt <项目> <owner-request.json>` 精确授权；不能通过邮件或普通决定采纳，也不会自动合并源码。见[本机编码新增授权](../../docs/dynamic-collaboration.md#explicit-local-approval-for-a-new-coding-task)。建议的读取机会不是厂商实时采纳的证明。
 - [模型路由](../../docs/model-routing.md)：显式启用 `modelRouting` 才按真实可得的能力/认证证据、项目验收样本、用量与预算选择下一次尝试。通过 `model-refresh` / `model-route` 查看能力和候选，或用已认证的 `route-next` 请求在安全边界选择指定允许路线。不热切换现有模型，不把未确认的运行或未知费用当成零。
 - 本地测试使用模拟厂商 CLI；真实账号认证、模型、effort、订阅扣费和服务端停止须单独验收，参见 [Windows CLI 验证](../../docs/windows-cli-validation.md)。

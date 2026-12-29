@@ -7,6 +7,16 @@ const OPTION = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const positive = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const statuses = ["queued", "reviewing", "awaiting-decision", "applied", "dismissed", "noted", "stale", "failed"];
+const localCodingCommand = "agent-autoloop project idea-code-adopt <项目> <owner-request.json>";
+type CodingOwnerRequest = { id: string; key: string; sha256: string; acknowledgePinnedWorkspace: true };
+type IdeaProgressOption =
+  | { id: string; command: string }
+  | { id: "adopt-code"; channel: "local"; command: string; request: CodingOwnerRequest };
+
+// A model cannot assign or increase the owner's priority through its advice.
+function priorityOf(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 10 ? value : 0;
+}
 
 // A narrow structural projection for current and older project snapshots. Raw owner idea text, role chat,
 // proposal reports, credentials, runtime memory tokens and unverified model advice are never included.
@@ -37,12 +47,12 @@ type IdeaState = {
   }[];
   ideas?: readonly {
     key: string;
-    request: { mode: string; targetTask?: string; baseVersion?: number };
+    request: { mode: string; targetTask?: string; baseVersion?: number; priority?: number };
     status: string;
     targetRun?: number;
     attempt?: unknown;
     receivedAt?: string;
-    proposal?: { sha256: string; affected: readonly string[]; advice: { action: string } };
+    proposal?: { sha256: string; affected: readonly string[]; advice: { action: string; coding?: boolean } };
     decision?: unknown;
     automatic?: unknown;
     related?: readonly string[];
@@ -51,6 +61,10 @@ type IdeaState = {
 
 export function isIdeaApproval(approval: { kind: string }) {
   return approval.kind === "idea";
+}
+
+export function isCodingIdea(idea: { proposal?: { advice: { action: string; coding?: boolean } } }) {
+  return idea.proposal?.advice.action === "add" && idea.proposal.advice.coding === true;
 }
 
 /** Only a matching current owner-decision gate produces a copyable hash-bound command. This is a persisted
@@ -69,9 +83,10 @@ export function projectIdeaProgress(state: IdeaState) {
         idea.proposal && ["add", "revise", "conflict", "none"].includes(idea.proposal.advice.action)
           ? idea.proposal.advice.action
           : undefined;
-      const approval =
+      const coding = isCodingIdea(idea);
+      const matches =
         idea.status === "awaiting-decision" && proposalSha256
-          ? state.approvals?.find(
+          ? state.approvals?.filter(
               (a) =>
                 isIdeaApproval(a) &&
                 a.task === idea.key &&
@@ -81,9 +96,30 @@ export function projectIdeaProgress(state: IdeaState) {
                 a.evidence.sha256 === proposalSha256,
             )
           : undefined;
-      const options = (approval?.options ?? [])
-        .filter((o) => OPTION.test(o.id))
-        .map((o) => ({ id: o.id, command: `idea-decision ${idea.key} ${proposalSha256} ${o.id}` }));
+      // Ambiguous or stale approval metadata never yields a copyable authorization.
+      const approval = matches?.length === 1 ? matches[0] : undefined;
+      const options: IdeaProgressOption[] = [];
+      for (const o of approval?.options ?? []) {
+        if (!OPTION.test(o.id) || approval?.options.filter((other) => other.id === o.id).length !== 1) continue;
+        if (o.id === "adopt-code") {
+          if (coding && proposalSha256)
+            options.push({
+              id: "adopt-code",
+              channel: "local",
+              command: localCodingCommand,
+              request: {
+                id: `idea-code-adopt-${idea.key.slice(6)}-${proposalSha256}`,
+                key: idea.key,
+                sha256: proposalSha256,
+                acknowledgePinnedWorkspace: true,
+              },
+            });
+          continue;
+        }
+        // A coding grant cannot be issued through even an apparently valid generic or remote option.
+        if (coding && o.id !== "dismiss") continue;
+        options.push({ id: o.id, command: `idea-decision ${idea.key} ${proposalSha256} ${o.id}` });
+      }
       const current = state.tasks?.find((t) => t.id === targetTask);
       const active = state.attempts?.find(
         (a) =>
@@ -113,6 +149,7 @@ export function projectIdeaProgress(state: IdeaState) {
         key: idea.key,
         status: idea.status,
         mode: idea.request.mode === "suggestion" ? "suggestion" : "manager",
+        priority: priorityOf(idea.request.priority),
         targetTask,
         baseVersion,
         targetRun,
@@ -123,12 +160,14 @@ export function projectIdeaProgress(state: IdeaState) {
             : undefined,
         proposalSha256,
         action,
+        ...(coding && { coding: true as const }),
         affected,
         holds: approval ? affected.filter((id) => state.tasks?.some((t) => t.id === id && !t.cancelled)) : [],
         approvalId: approval?.id,
         options,
         decision: typeof idea.decision === "string" && OPTION.test(idea.decision) ? idea.decision : undefined,
         automatic:
+          !coding &&
           object(idea.automatic) &&
           typeof idea.automatic.task === "string" &&
           TASK.test(idea.automatic.task) &&
@@ -162,10 +201,12 @@ export function nextProjectActions(
 ) {
   const ideas = projectIdeaProgress(state);
   const actions: {
-    kind: "owner-code-validation" | "owner-idea-decision";
+    kind: "owner-code-validation" | "owner-idea-decision" | "owner-idea-code-adoption";
     title: string;
     detail: string;
     command: string;
+    request?: CodingOwnerRequest;
+    dismissCommand?: string;
   }[] = [];
   if (
     state.config?.sourceReview &&
@@ -184,16 +225,35 @@ export function nextProjectActions(
     });
   }
   let decisionCharacters = 0;
-  for (const idea of ideas.filter((item) => item.options.length).slice(0, 6)) {
+  for (const idea of ideas
+    .filter((item) => item.options.length)
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, 6)) {
+    const local = idea.options.find((option) => "channel" in option && option.channel === "local");
+    const dismiss = idea.options.find((option) => option.id === "dismiss");
     const command = idea.options.map((option) => option.command).join("\n");
     // Keep an entire choice group together. Progress mail is bounded; never present a chopped SHA as a command.
-    if (decisionCharacters + command.length > 4500) break;
-    decisionCharacters += command.length;
+    const size = command.length + (local && "request" in local ? JSON.stringify(local.request).length : 0);
+    if (decisionCharacters + size > 4500) break;
+    decisionCharacters += size;
+    if (idea.coding && local && "request" in local) {
+      actions.push({
+        kind: "owner-idea-code-adoption",
+        title: `待你在本机确认编码新增 ${idea.key}`,
+        detail: `优先级 ${idea.priority}。新增编码任务需要负责人在原已固定仓库工作区内单独授权，不能通过 Gmail、普通意图决定或自动新增采纳。请先在本机查看并审核完整提案、路线、预算与权限；确认后仅在本机运行以下命令，使用相应 JSON。若不采纳，可回复完整 dismiss 口令。`,
+        command: local.command,
+        request: local.request,
+        dismissCommand: dismiss?.command,
+      });
+      continue;
+    }
     const kind = idea.action === "add" ? "新增任务" : idea.action === "revise" ? "修订任务" : "冲突备选方案";
     actions.push({
       kind: "owner-idea-decision",
       title: `待你决定 ${idea.key}`,
-      detail: `待确认：${kind}，仅涉及 ${idea.affected.join("、") || "独立新增"}。邮件只显示安全摘要；采纳前请在本机查看完整方案。adopt 为采纳，dismiss 为关闭；冲突选项按完整方案编号选择。仅复制一个口令回复，旧哈希不得复用。`,
+      detail: idea.coding
+        ? `优先级 ${idea.priority}。此编码方案没有可用的当前本机采纳口令；只能关闭，或在本机核对完整状态。请勿通过邮件或普通意图决定授予编码权限。`
+        : `待确认：${kind}，优先级 ${idea.priority}，仅涉及 ${idea.affected.join("、") || "独立新增"}。邮件只显示安全摘要；采纳前请在本机查看完整方案。adopt 为采纳，dismiss 为关闭；冲突选项按完整方案编号选择。仅复制一个口令回复，旧哈希不得复用。`,
       command,
     });
   }

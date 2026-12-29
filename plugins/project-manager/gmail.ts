@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type Project, type Source } from "./project.ts";
 import { progressText, summarize } from "./summary.ts";
-import { isIdeaApproval } from "./attention.ts";
+import { isCodingIdea, isIdeaApproval } from "./attention.ts";
 
 type Header = { name: string; value: string };
 type Part = { mimeType?: string; filename?: string; body?: { data?: string }; parts?: Part[]; headers?: Header[] };
@@ -69,6 +69,15 @@ export function incoming(mail: Mail, binding: Pick<Binding, "owner" | "subject" 
 }
 
 const ideaCommand = /^(?:idea-decision|idea|suggest)(?:\s|[:：]|$)/i;
+const localCodingCommand =
+  /^(?:(?:agent-autoloop|allbots|node[ \t]+bin[\\/]agent-autoloop\.ts)[ \t]+project[ \t]+|project[ \t]+)?idea-code-adopt(?:\s|[:：]|$)/i;
+const codingDecisionHint =
+  "编码新增必须由原项目负责人在本机核对完整方案后执行 project idea-code-adopt；Gmail 不能授权编码任务。可回复「状态」查看本机操作方式或完整的 dismiss 关闭口令。";
+class LocalCodingDecisionRequired extends Error {
+  constructor() {
+    super(codingDecisionHint);
+  }
+}
 function ideaSource(source: Source): Source {
   // The authenticated Gmail message ID is the durable idempotency key, not text supplied inside a reply.
   return /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,119}$/.test(source.id)
@@ -78,10 +87,13 @@ function ideaSource(source: Source): Source {
 
 export function applyMessage(project: Project, source: Source, text: string) {
   if (/^(状态|进度|status)[？?]?$/i.test(text)) return { status: true };
+  if (localCodingCommand.test(text)) throw new LocalCodingDecisionRequired();
   const decision = /^idea-decision[ \t]+(@idea:[1-9]\d{0,15})[ \t]+([a-f0-9]{64})[ \t]+([a-z0-9][a-z0-9-]{0,79})$/.exec(
     text,
   );
   if (decision) {
+    const coding = project.state().ideas?.some((i) => i.key === decision[1] && isCodingIdea(i));
+    if (decision[3] === "adopt-code" || (coding && decision[3] !== "dismiss")) throw new LocalCodingDecisionRequired();
     const item = project.ideaDecision(ideaSource(source), decision[1], decision[2], decision[3]);
     return { text: `意图 ${item.key} 的决定已登记。回复「状态」查看当前结果。`, key: item.key };
   }
@@ -114,8 +126,16 @@ export function applyMessage(project: Project, source: Source, text: string) {
     throw new Error("请使用 idea <内容>、suggest <任务> <版本> <内容> 或状态中的完整 idea-decision 口令");
   const approval = /^审批\s+(\d+)\s+([a-z0-9-]+)$/i.exec(text);
   if (approval) {
-    if (project.state().approvals.some((a) => a.id === Number(approval[1]) && isIdeaApproval(a)))
-      throw new Error("这项意图需要状态中的完整 idea-decision 哈希口令，不接受通用审批");
+    const state = project.state();
+    const idea = state.approvals.find((a) => a.id === Number(approval[1]) && isIdeaApproval(a));
+    if (
+      idea &&
+      (approval[2] === "adopt-code" ||
+        approval[2] === "adopt-coding" ||
+        state.ideas?.some((i) => i.key === idea.task && isCodingIdea(i)))
+    )
+      throw new LocalCodingDecisionRequired();
+    if (idea) throw new Error("这项意图需要状态中的完整 idea-decision 哈希口令，不接受通用审批");
     project.decide(source, Number(approval[1]), approval[2]);
     return { text: `审批 #${approval[1]} 已登记：${approval[2]}。` };
   }
@@ -231,6 +251,8 @@ export function fingerprintOf(summary: ReturnType<typeof summarize>) {
         idea.attempt,
         idea.proposalSha256,
         idea.action,
+        idea.priority,
+        idea.coding,
         idea.affected,
         idea.holds,
         idea.related,
@@ -238,7 +260,7 @@ export function fingerprintOf(summary: ReturnType<typeof summarize>) {
         idea.automatic,
         idea.availability,
         idea.eligibleRun,
-        idea.options.map((option) => option.id),
+        idea.options.map((option) => [option.id, "channel" in option ? option.channel : "entry"]),
       ]),
     ]),
   );
@@ -272,7 +294,7 @@ export async function syncGmail(root: string, id: string, project: Project, gmai
         state,
         "welcome",
         `这是项目经理的 Gmail 会话。\n回复「状态」查看进度，回复「问 你的问题」让经理答复。\n` +
-          `idea <内容> 提交经理分析，suggest <任务> <版本> <内容> 记录版本化建议。意图决定只复制进度中的完整 idea-decision 口令。\n` +
+          `idea <内容> 提交经理分析，suggest <任务> <版本> <内容> 记录版本化建议。普通意图决定只复制进度中的完整 idea-decision 口令；编码新增只能在本机另行授权，不能邮件采纳。\n` +
           `其他审批请复制进度邮件中的对应回复。修改任务请从电脑填写，或使用说明里的带版本邮件格式。\n\n${progressText(summarize(view, root))}`,
       );
       save(root, state);
@@ -310,9 +332,11 @@ export async function syncGmail(root: string, id: string, project: Project, gmai
             enqueue(
               state,
               "reply/" + mail.id,
-              ideaCommand.test(text)
-                ? "这封意图消息未生效。请回复「状态」，核对任务当前版本、方案完整哈希和可选口令，再重新提交。"
-                : `这封消息需要处理：${(e as Error).message.slice(0, 400)}`,
+              e instanceof LocalCodingDecisionRequired
+                ? codingDecisionHint
+                : ideaCommand.test(text) || localCodingCommand.test(text)
+                  ? "这封意图消息未生效。请回复「状态」，核对任务当前版本、方案完整哈希和可选口令，再重新提交。"
+                  : `这封消息需要处理：${(e as Error).message.slice(0, 400)}`,
             );
           }
         }

@@ -135,12 +135,12 @@ type IncidentView = {
 type DecisionView = { id: number; task: string; kind: string; decision?: string };
 type IdeaView = {
   key: string;
-  request: { targetTask?: string; baseVersion?: number; mode: string };
+  request: { targetTask?: string; baseVersion?: number; mode: string; priority?: number };
   receivedAt?: string;
   status: string;
   targetRun?: number;
   attempt?: number;
-  proposal?: { sha256?: string; affected?: readonly string[] };
+  proposal?: { sha256?: string; affected?: readonly string[]; advice?: unknown };
   decision?: string;
   automatic?: { task?: string; calls?: number };
 };
@@ -197,6 +197,9 @@ type MemoryIdea = {
   mode: "manager" | "suggestion";
   targetTask?: string;
   baseVersion?: number;
+  /** Absent in historical records means zero; preserving absence keeps old snapshots byte-compatible. */
+  priority?: number;
+  coding?: true;
   receivedAt?: string;
   status: string;
   targetRun?: number;
@@ -299,11 +302,24 @@ const ideaStates = [
   "failed",
   "superseded",
 ];
-const ideaDecisions = ["adopt", "dismiss", "choice", "automatic-owner-policy", "superseded", "pause", "increase"];
+const ideaDecisions = [
+  "adopt",
+  "adopt-code",
+  "dismiss",
+  "choice",
+  "automatic-owner-policy",
+  "superseded",
+  "pause",
+  "increase",
+];
 const ideaId = (key: unknown) =>
   typeof key === "string" && /^@idea:[1-9][0-9]{0,15}$/.test(key) && positive(Number(key.slice(6))) ? key : undefined;
-const safeIdeaDecision = (decision: unknown) =>
-  typeof decision === "string" && decision ? oneOf(decision, ideaDecisions, "decided") : undefined;
+const safeIdeaDecision = (decision: unknown, coding = false) =>
+  typeof decision === "string" && decision
+    ? decision === "adopt-code" && !coding
+      ? "decided"
+      : oneOf(decision, ideaDecisions, "decided")
+    : undefined;
 const safeTime = (v: unknown) => {
   if (typeof v !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(v)) return;
   const at = Date.parse(v);
@@ -408,11 +424,20 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
       .slice(0, IDEA_AFFECTED_LIMIT);
     const autoTask = i.automatic?.task,
       autoCalls = i.automatic?.calls;
+    const advicePayload = i.proposal?.advice;
+    const coding =
+      !!proposalHash && object(advicePayload) && advicePayload.action === "add" && advicePayload.coding === true;
+    const priority =
+      typeof req.priority === "number" && Number.isInteger(req.priority) && req.priority >= 0 && req.priority <= 10
+        ? req.priority
+        : undefined;
     ideas.push({
       key,
       mode: req.mode,
       targetTask,
       baseVersion,
+      ...(priority !== undefined && { priority }),
+      ...(coding && { coding: true as const }),
       receivedAt: safeTime(i.receivedAt),
       status: oneOf(i.status, ideaStates),
       targetRun: target && target.task === targetTask && target.version === baseVersion ? target.run : undefined,
@@ -420,14 +445,16 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
       ...(proposalHash && {
         proposal: { sha256: proposalHash, affected, omittedAffected: rawAffected.length - affected.length },
       }),
-      decision: safeIdeaDecision(i.decision),
-      ...(i.status === "applied" &&
+      decision: safeIdeaDecision(i.decision, coding),
+      ...(!coding &&
+        i.status === "applied" &&
         typeof autoTask === "string" &&
         known.has(autoTask) &&
         positive(autoCalls) && { automatic: { task: autoTask, calls: autoCalls } }),
     });
   }
   const knownIdeas = new Set(ideas.map((i) => i.key));
+  const codingIdeas = new Set(ideas.filter((idea) => idea.coding).map((idea) => idea.key));
   const latest = new Map<string, AttemptView>();
   const system = new Set(["@plan", "@review", "@triage"]);
   let ignoredHistory = 0;
@@ -540,7 +567,10 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
       i.status === "awaiting-decision" ? 0 : i.status === "reviewing" ? 1 : i.status === "queued" ? 2 : 3;
     let size = 0;
     // Give pending owner decisions a bounded place before historical work can consume the snapshot.
-    for (const idea of ideas.sort((a, b) => rank(a) - rank(b) || Number(b.key.slice(6)) - Number(a.key.slice(6)))) {
+    for (const idea of ideas.sort(
+      (a, b) =>
+        rank(a) - rank(b) || (b.priority ?? 0) - (a.priority ?? 0) || Number(b.key.slice(6)) - Number(a.key.slice(6)),
+    )) {
       const n = byteSize(idea) + 1;
       if (content.ideas.length >= IDEA_LIMIT || size + n > IDEA_BYTES) {
         content.omitted.ideas++;
@@ -669,7 +699,7 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
       kind: approval.kind === "idea" ? "idea" : oneOf(approval.kind, approvalKinds),
       status:
         approval.kind === "idea"
-          ? (safeIdeaDecision(approval.decision) ?? "pending")
+          ? (safeIdeaDecision(approval.decision, codingIdeas.has(approval.task)) ?? "pending")
           : approval.decision
             ? /^apply-\d{1,8}$/.test(approval.decision)
               ? "applied-revision"

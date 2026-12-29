@@ -7,6 +7,7 @@ This page distinguishes the currently implemented local protocol from the longer
 - Shared memory: implemented as the opt-in, bounded, versioned [project memory protocol](project-memory.md). A worker can explicitly read current accepted named evidence with scoped authorization; it cannot browse another worker's unrestricted filesystem, raw chats or an unverified mutable checkout.
 - Dynamic ideas: owner-authorized `idea` input is persisted before any manager sees it. One budget-accounted, read-only `@idea:N` manager turn proposes no change, a new task, a revision, or a conflict. With a spare execution slot the manager can work while existing agents continue. Without capacity or budget, the idea waits; it does not silently stop unrelated workers.
 - Automatic addition: optional owner policy below authorizes only bounded, independent, text-output tasks on existing managed routes, subject to existing task/call/token limits and the final-review reservation. Without this policy or available capacity, additions and all existing-contract revisions require an exact proposal decision. No arbitrary tool/route/workspace grants.
+- Coding addition: a manager may propose an `add` with `coding: true`, but this is only a request for an additional editing task in the existing owner-pinned workspace, never an automatic addition. This requires a managed (non-direct) project with `workspace`, `sourceReview: true`, `finalReview: true`, a separate file-capable registered `reviewRoute` and `humanAcceptance: true`. Only the original local project owner can explicitly authorize the exact proposal on the existing repository/baseline with already registered eligible editing routes (Codex, Claude Code or Antigravity) and remaining limits. An ordinary `idea-decision`, delegated entry or authenticated Gmail reply cannot grant editing authority; they may dismiss it. The proposal is not a merge, permission to access a different checkout, or approval of the resulting source.
 - Direct suggestions: an authenticated task-targeted suggestion binds to the exact task version and current known attempt (or, if not running, one next safe attempt). With owner-enabled memory sharing and a supported local managed route, the active worker can poll its own `kind:suggestions` endpoint. This is a read, **not proof of delivery/adoption and not a live vendor-session switch**. A bound suggestion is not silently replayed into another attempt; if the provider cannot read it, the manager can propose a new approved contract version. A stale target or unauthorized/duplicate altered input is refused.
 - Conflict handling: a manager can flag overlapping dependencies or reported cross-task incompatibility using the actual earlier owner suggestions and typed alternatives. A pending conflict/revision freezes new dispatch of only the affected closure; unrelated tasks continue, and old in-flight attempts may finish only for their old version. An exact owner choice atomically applies one typed contract revision and invalidates its dependent versions and old acceptance. Multiple coordinated contract changes may require further explicitly validated revisions. The conflict report is advisory, not an automatic semantic proof that every possible inconsistency was found.
 - Model routing: implemented as an optional [evidence-based next-attempt router](model-routing.md), with owner-approved scopes, measured/estimated quality and costs, conservative reservations and safe terminal-failure transitions. Do not infer actual installed supplier capability or pricing from a local fixture or catalog response.
@@ -29,7 +30,7 @@ Or a directed owner suggestion with an exact existing task/version:
 {"kind":"idea","id":"design-suggestion-1","mode":"suggestion","targetTask":"design","baseVersion":2,"text":"Please consider the alternative layout while working; keep the current acceptance rules unless separately approved."}
 ```
 
-`agent-autoloop project input demo owner idea.json` returns the persisted idea key/status. Continue `agent-autoloop project run demo --watch` and inspect `project status`, `progress`, or `timeline`. Read the **complete proposed delta** from status, including affected tasks, alternatives and estimated calls. An explicit replacement may name `supersedes` prior authenticated input IDs for the same target; unrelated inputs are never replaced merely because a later message arrived.
+`agent-autoloop project input demo owner idea.json` returns the persisted idea key/status. An owner request may also specify integer `priority` from 0 to 10 (default 0) for the manager's idea-analysis queue; this does not authorize more calls or change the priority of a newly added task. The manager cannot assign its own owner priority. Continue `agent-autoloop project run demo --watch` and inspect `project status`, `progress`, or `timeline`. Read the **complete proposed delta** from status, including affected tasks, alternatives and estimated calls. An explicit replacement may name `supersedes` prior authenticated input IDs for the same target; unrelated inputs are never replaced merely because a later message arrived.
 
 For a pending proposal, use the actual approval key, exact SHA-256 and choice shown by the project. The ordinary legacy decision command does not authorize an idea:
 
@@ -38,6 +39,22 @@ For a pending proposal, use the actual approval key, exact SHA-256 and choice sh
 ```
 
 Use `dismiss` to preserve the old contract, or an exact named conflict option. Do not copy the example hash. Previously applied identical owner input/decision IDs are idempotent; changed text under the same ID, outdated basis, or invalid approval hash cannot repeat a dispatch. A manager receipt or artifact is never itself owner authorization. Real vendor live advice/polling availability remains unverified; offline tests exercise the actual scheduler, local HTTP capability and authenticated input protocol, not a paid provider.
+
+### Explicit local approval for a new coding task
+
+For an `add` proposal marked `coding: true`, the displayed `adopt-code` option is a **local-only** action, not an `idea-decision` option usable through project input or email. First inspect the full current proposal, its permitted route, the existing pinned workspace and limits on calls and tokens. Copy the exact current idea key and proposal SHA-256 into an owner request file, using a unique id (keep the same id on retry of the identical request):
+
+```json
+{"id":"authorize-coding-task-1","key":"@idea:1","sha256":"<exact proposal hash>","acknowledgePinnedWorkspace":true}
+```
+
+On the original project's local owner CLI, run:
+
+```sh
+agent-autoloop project idea-code-adopt demo owner-request.json
+```
+
+This exact owner command can authorize the newly named editing task in the existing pinned workspace. It cannot authorize a different repository/base, arbitrary paths or unregistered routes, does not merge or push source, and does not waive subsequent source validation and acceptance gates. If the owner does not want the change, the existing exact `idea-decision ... dismiss` input is sufficient. Do not send the local request JSON as a Gmail decision.
 
 ## Design rationale and remaining boundaries
 

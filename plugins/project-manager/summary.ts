@@ -258,7 +258,16 @@ export function progressText(view: ReturnType<typeof summarize>) {
   ];
 
   const lines: string[] = [`【进度概括】${summaryParts.join("，")}。（项目经理：${view.manager}）`];
-  for (const action of view.nextActions) lines.push("", `【${action.title}】`, action.detail, action.command);
+  for (const action of view.nextActions) {
+    lines.push("", `【${action.title}】`, action.detail, action.command);
+    if (action.kind === "owner-idea-code-adoption" && action.request) {
+      lines.push(
+        "仅在本机将以下 JSON 保存为 owner-request.json（不要作为邮件决定发送）：",
+        JSON.stringify(action.request),
+      );
+      if (action.dismissCommand) lines.push("仅关闭此方案时可回复：", action.dismissCommand);
+    }
+  }
   if (view.ideaGate) {
     lines.push(
       "",
@@ -282,7 +291,7 @@ export function progressText(view: ReturnType<typeof summarize>) {
     const active = new Set(["queued", "reviewing", "awaiting-decision"]);
     const ordered = [...view.ideas]
       .reverse()
-      .sort((a, b) => Number(active.has(b.status)) - Number(active.has(a.status)));
+      .sort((a, b) => Number(active.has(b.status)) - Number(active.has(a.status)) || b.priority - a.priority);
     const visible = ordered.slice(0, 12);
     lines.push("", "【意图与建议检查点】");
     for (const idea of visible) {
@@ -302,11 +311,13 @@ export function progressText(view: ReturnType<typeof summarize>) {
         ? ` 已按 owner 预授权新增 ${idea.automatic.task}（${idea.automatic.calls} 次调用上限）。`
         : "";
       lines.push(
-        `- ${idea.key}：${ideaLabels[idea.status] ?? idea.status}${location}${attempt}。${checkpoint}${automatic}`,
+        `- ${idea.key}：${ideaLabels[idea.status] ?? idea.status}，优先级 ${idea.priority}${idea.coding ? "，编码新增（须本机授权）" : ""}${location}${attempt}。${checkpoint}${automatic}`,
       );
     }
     const decisionCount = view.ideas.filter((item) => item.options.length).length;
-    const shownDecisions = view.nextActions.filter((action) => action.kind === "owner-idea-decision").length;
+    const shownDecisions = view.nextActions.filter(
+      (action) => action.kind === "owner-idea-decision" || action.kind === "owner-idea-code-adoption",
+    ).length;
     if (decisionCount > shownDecisions)
       lines.push(`另有 ${decisionCount - shownDecisions} 项待决定口令未显示，请在本机查看完整项目状态。`);
     if (view.ideas.length > visible.length) lines.push(`另有 ${view.ideas.length - visible.length} 条记录未显示。`);
