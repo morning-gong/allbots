@@ -13,6 +13,24 @@ A local, cross-app AI project orchestrator. Give one manager a goal, fan out ind
 
 This is a Grok Bot-style coordination pattern, not an official Grok integration. Listed providers depend on their own official CLI support, authentication and account entitlements.
 
+
+## Try the offline multi-agent demo
+
+With the repository already checked out and **Node.js 24+**, run:
+
+```sh
+npm run demo
+```
+
+Or run `node --disable-warning=ExperimentalWarning scripts/offline-project-demo.ts` directly. No installed vendor CLI, model/API key or Gmail login is needed. It executes four existing regression/acceptance fixtures:
+
+1. **Model routing:** real local CLI doubles exercise fast/strong route selection, failure recovery on the next attempt, and call/token accounting without restarting an unaffected peer.
+2. **Two inputs and live steering:** the original owner starts a project; a separately authenticated entry sends a targeted suggestion and a manager idea while the original workers run. An independently bounded task is added without restarting them.
+3. **Budget gates:** the persisted Project state-machine fixture checks that an exhausted manager budget does not stall unrelated work, and that auto-add cannot exceed existing commitments.
+4. **Provisional checkpoints:** three concurrent local CLI workers use real loopback HTTP, separate publication/read authorization, precise draft evidence, denial of an unauthorized peer, and expiry after terminal receipt or revocation.
+
+The stages run **separate temporary fixture projects**, not one continuous vendor session. Each prints actual test results; any failure exits nonzero, and the demo cleans its temporary data. Fixture model names, usage and responses are synthetic, so this does not establish any real vendor's availability, cost, latency or quality. Configure and explicitly authorize real provider runs separately.
+
 ## Run from source
 
 Requires Node.js 24+, Git, and a provider CLI configured according to that provider's documentation.
