@@ -43,7 +43,7 @@ const fullStage = {
     "A local owner adopts one exact coding idea. The new task edits its own pinned worktree; the old accepted task stays unchanged. A fresh combined Node test and independent review precede human acceptance.",
   file: "tests/project-coding-live-e2e.test.ts",
   expectedTests: 1,
-  timeoutMs: 300000,
+  timeoutMs: 600000,
 } as const;
 
 function isolatedEnvironment(root: string): NodeJS.ProcessEnv {

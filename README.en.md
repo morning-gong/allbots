@@ -38,7 +38,7 @@ The default is the quick mode (typically tens of seconds, depending on system lo
 npm run demo -- --full
 ```
 
-Full mode runs the four stages above plus the existing end-to-end coding acceptance fixture (typically a few minutes). It creates a real temporary Git repository, completes the original coding task, records an exact local owner adoption of a new coding idea, uses a separate pinned worktree without replacing the old accepted edit, runs a fresh combined Node test, gets an independent review of actual source evidence, and records the simulated owner's final approval. Git, local Node validation and scheduler operations are real; only the model replies are fixtures. Your repository remains untouched and no real provider is contacted.
+Full mode runs the four stages above plus the existing end-to-end coding acceptance fixture (typically a few minutes; its outer test timeout is ten minutes for busy machines). It creates a real temporary Git repository, completes the original coding task, records an exact local owner adoption of a new coding idea, uses a separate pinned worktree without replacing the old accepted edit, runs a fresh combined Node test, gets an independent review of actual source evidence, and records the simulated owner's final approval. Git, local Node validation and scheduler operations are real; only the model replies are fixtures. Your repository remains untouched and no real provider is contacted.
 
 [Windows test permissions](docs/windows-test-capabilities.md)
 
