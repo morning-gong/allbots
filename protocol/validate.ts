@@ -58,8 +58,9 @@ export function addUsage(total: Usage | undefined, more: Usage | undefined): Usa
   return result;
 }
 
-/** Combine complementary readings of the same launch (per-turn tokens + session-derived price, for example).
- * Prefer the launch-specific complete value; never count two readings of the same quantity twice. */
+/** Combine readings of the same launch (per-turn tokens + session-derived price, for example). A complete value
+ * may supersede a smaller lower bound, but it cannot silently erase a greater known bound or disagreeing measurement.
+ * In that case retain the greater value as partial; never count overlapping readings twice. */
 export function mergeUsage(instant: Usage | undefined, delta: Usage | undefined): Usage | undefined {
   if (!instant) return delta;
   if (!delta) return instant;
@@ -68,12 +69,13 @@ export function mergeUsage(instant: Usage | undefined, delta: Usage | undefined)
     const primary = usageReported(instant, field);
     const secondary = usageReported(delta, field);
     if (primary === undefined && secondary === undefined) continue;
-    if (usageMeasured(instant, field)) result[field] = primary;
-    else if (usageMeasured(delta, field)) result[field] = secondary;
-    else {
-      result[field] = Math.max(primary ?? 0, secondary ?? 0);
+    const primaryKnown = usageMeasured(instant, field);
+    const secondaryKnown = usageMeasured(delta, field);
+    const conflict = primaryKnown && secondaryKnown && primary !== secondary;
+    const bound = Math.max(primary ?? 0, secondary ?? 0);
+    result[field] = bound;
+    if (conflict || (!(primaryKnown && primary === bound) && !(secondaryKnown && secondary === bound)))
       markPartial(result, field);
-    }
   }
   return result;
 }
