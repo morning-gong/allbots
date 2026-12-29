@@ -13,6 +13,8 @@ import { Project, type Config } from "../plugins/project-manager/project.ts";
 import { localActor } from "../plugins/project-manager/local-actor.ts";
 import { scheduler } from "../plugins/project-manager/run.ts";
 import { readMemoryAudit } from "../plugins/project-manager/memory-access.ts";
+import type { MemorySharing } from "../plugins/project-manager/memory-view.ts";
+import type { MemoryCheckpointDescriptor } from "../plugins/project-manager/memory-checkpoint.ts";
 
 const owner = (id: string) => ({ entry: "owner", actor: localActor(), id });
 const marker = "PROVISIONAL-CHECKPOINT-FIXTURE:";
@@ -21,25 +23,6 @@ const secretTail = "random draft only on the scoped localhost API";
 const cli = join(import.meta.dirname, "../bin/agent-autoloop.ts");
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const ids = ["producer", "reader", "denied"] as const;
-
-// The extended policy is intentionally structural while independently developed production interfaces are pending.
-type CheckpointPolicy = NonNullable<Config["memorySharing"]> & {
-  checkpointPublishers: Record<string, string[]>;
-  readers: Record<string, { tasks: string[]; source?: true; checkpoints?: true }>;
-};
-type Descriptor = {
-  kind: "checkpoint";
-  provisional: true;
-  checkpointId: string;
-  task: string;
-  run: number;
-  version: number;
-  name: string;
-  sha256: string;
-  bytes: number;
-  publishedAt: string;
-};
-type CheckpointProject = Project & { checkpointHistory(): Descriptor[] };
 
 function fake(area: string) {
   const file = join(area, "fake-checkpoint.mjs");
@@ -140,9 +123,9 @@ function fake(area: string) {
 test("active independent workers publish and read one scoped provisional checkpoint through real managed HTTP", async () => {
   const area = mkdtempSync(join(tmpdir(), "allbots-checkpoint-live-"));
   const root = join(area, "projects", "demo");
-  const p = new Project(root) as CheckpointProject;
+  const p = new Project(root);
   const runner = scheduler(p, root);
-  const policy: CheckpointPolicy = {
+  const policy: MemorySharing = {
     enabled: true,
     checkpointPublishers: { producer: ["draft.txt"] },
     readers: {
@@ -231,7 +214,7 @@ test("active independent workers publish and read one scoped provisional checkpo
       timeout: 15000,
       windowsHide: true,
     });
-  const historyCLI = (): Descriptor[] => {
+  const historyCLI = (): MemoryCheckpointDescriptor[] => {
     const result = commandCLI("checkpoint-list");
     assert.equal(result.status, 0, result.stderr + result.stdout);
     assert.ok(!result.stdout.includes(marker));
@@ -273,10 +256,8 @@ test("active independent workers publish and read one scoped provisional checkpo
     assert.equal(Object.hasOwn(descriptor, "text"), false);
     assert.deepEqual(historyCLI(), history);
     const audit = readMemoryAudit(root);
-    const publishAudit = audit.filter(
-      (a) => String(a.kind) === "checkpoint-publish" && a.idHash === hash("publish-one"),
-    );
-    const readAudit = audit.filter((a) => String(a.kind) === "checkpoint" && a.idHash === hash("checkpoint-read-live"));
+    const publishAudit = audit.filter((a) => a.kind === "checkpoint-publish" && a.idHash === hash("publish-one"));
+    const readAudit = audit.filter((a) => a.kind === "checkpoint" && a.idHash === hash("checkpoint-read-live"));
     assert.equal(publishAudit.length, 1);
     assert.equal(readAudit.length, 1);
     assert.equal(publishAudit[0].readerTask, "producer");
@@ -324,11 +305,11 @@ test("active independent workers publish and read one scoped provisional checkpo
       readMemoryAudit(root).map((row) => ({ ...row })),
     );
     assert.equal(
-      afterAudit.filter((a) => String(a.kind) === "checkpoint-publish" && a.idHash === hash("publish-one")).length,
+      afterAudit.filter((a) => a.kind === "checkpoint-publish" && a.idHash === hash("publish-one")).length,
       1,
     );
     assert.equal(
-      afterAudit.filter((a) => String(a.kind) === "checkpoint" && a.idHash === hash("checkpoint-read-live")).length,
+      afterAudit.filter((a) => a.kind === "checkpoint" && a.idHash === hash("checkpoint-read-live")).length,
       1,
     );
   } finally {
