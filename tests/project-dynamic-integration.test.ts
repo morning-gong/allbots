@@ -4,38 +4,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type {
-  DynamicIntentPolicy,
-  IdeaAdvice,
-  IdeaBasis,
-  IdeaProposal,
-  UserIdeaRequest,
-} from "../plugins/project-manager/dynamic-intent.ts";
-import { Project, type Attempt, type Config, type Source, type Task } from "../plugins/project-manager/project.ts";
+import type { DynamicIntentPolicy, IdeaAdvice, UserIdeaRequest } from "../plugins/project-manager/dynamic-intent.ts";
+import {
+  Project,
+  type Attempt,
+  type Config,
+  type IdeaRecord,
+  type Source,
+  type Task,
+} from "../plugins/project-manager/project.ts";
 
-// Typed contract for the Project seam while its implementation is developed in parallel.
-type IdeaRecord = {
-  key: string;
-  request: UserIdeaRequest;
-  basis: IdeaBasis;
-  status: "queued" | "reviewing" | "awaiting-decision" | "applied" | "dismissed" | "noted" | "stale" | "failed";
-  proposal?: IdeaProposal;
-};
-type WorkerSuggestion = {
-  id: string;
-  text: string;
-  targetTask: string;
-  version: number;
-  submittedAt: string;
-  mode: "suggestion";
-};
-type DynamicProject = Omit<Project, "state"> & {
-  state(): ReturnType<Project["state"]> & { ideas?: IdeaRecord[] };
-  idea(source: Source, request: UserIdeaRequest): { key: string; status: IdeaRecord["status"] };
-  ideaDecision(source: Source, key: string, sha256: string, decision: string): unknown;
-  suggestions(context: { task: string; run: number; version: number; route: string }): WorkerSuggestion[];
-};
-type FixtureConfig = Config & { dynamicIntent?: DynamicIntentPolicy };
 const owner = (id: string): Source => ({ entry: "owner", actor: "owner", id });
 const task = (id: string, dependencies: string[] = []): Task => ({
   id,
@@ -78,7 +56,7 @@ const autoPolicy: DynamicIntentPolicy = {
   maxIdeas: 10,
   autoAdd: { routes: ["exec"], maxNewTasks: 1, maxCallsPerTask: 1, maxTotalCalls: 1 },
 };
-const config = (overrides: Partial<FixtureConfig> = {}): FixtureConfig => ({
+const config = (overrides: Partial<Config> = {}): Config => ({
   goal: "Deliver independent task notes and a dependent report",
   inputs: "",
   acceptance: "All current files satisfy the fixed contract",
@@ -100,9 +78,9 @@ const config = (overrides: Partial<FixtureConfig> = {}): FixtureConfig => ({
   humanAcceptance: true,
   ...overrides,
 });
-function fixture(overrides: Partial<FixtureConfig> = {}) {
+function fixture(overrides: Partial<Config> = {}) {
   const root = mkdtempSync(join(tmpdir(), "project-dynamic-"));
-  const open = (): DynamicProject => new Project(root) as unknown as DynamicProject;
+  const open = (): Project => new Project(root);
   let project = open();
   const c = config(overrides);
   project.create(c, owner("start"));
@@ -131,7 +109,7 @@ function fixture(overrides: Partial<FixtureConfig> = {}) {
     },
   };
 }
-function withProject(run: (f: ReturnType<typeof fixture>) => void, overrides: Partial<FixtureConfig> = {}) {
+function withProject(run: (f: ReturnType<typeof fixture>) => void, overrides: Partial<Config> = {}) {
   const f = fixture(overrides);
   try {
     run(f);
@@ -139,39 +117,39 @@ function withProject(run: (f: ReturnType<typeof fixture>) => void, overrides: Pa
     f.close();
   }
 }
-function claim(p: DynamicProject, expected: string): Attempt {
+function claim(p: Project, expected: string): Attempt {
   const a = p.claim();
   assert.ok(a, "Expected claim for " + expected);
   assert.equal(a.task, expected);
   return a;
 }
-function finish(p: DynamicProject, a: Attempt, value = "original-" + a.task) {
+function finish(p: Project, a: Attempt, value = "original-" + a.task) {
   p.receive(a.run, { outcome: "done" }, { artifact: { [a.task + ".txt"]: value } }, "started");
 }
-function idea(p: DynamicProject, key: string): IdeaRecord {
+function idea(p: Project, key: string): IdeaRecord {
   const found = p.state().ideas?.find((i) => i.key === key);
   assert.ok(found, "Missing durable idea " + key);
   return found;
 }
-function work(p: DynamicProject, id: string) {
+function work(p: Project, id: string) {
   const found = p.state().tasks.find((t) => t.id === id);
   assert.ok(found, "Missing durable task " + id);
   return found;
 }
-function submit(p: DynamicProject, req: UserIdeaRequest) {
+function submit(p: Project, req: UserIdeaRequest) {
   const result = p.idea(owner(req.id), req);
   assert.match(result.key, /^@idea:\d+$/);
   assert.equal(idea(p, result.key).request.id, req.id);
   return result.key;
 }
-function advise(p: DynamicProject, key: string, advice: IdeaAdvice): IdeaRecord {
+function advise(p: Project, key: string, advice: IdeaAdvice): IdeaRecord {
   const a = claim(p, key);
   assert.equal(a.route.id, p.state().config.manager);
   assert.deepEqual(a.outputs, []);
   p.receive(a.run, { outcome: "done" }, advice, "started");
   return idea(p, key);
 }
-function digest(p: DynamicProject, key: string) {
+function digest(p: Project, key: string) {
   const sha = idea(p, key).proposal?.sha256;
   assert.match(sha ?? "", /^[a-f0-9]{64}$/);
   return sha!;
@@ -179,9 +157,9 @@ function digest(p: DynamicProject, key: string) {
 function routeContext(a: Attempt) {
   return { task: a.task, run: a.run, version: a.version, route: a.route.id };
 }
-function notDisclosed(p: DynamicProject, context: ReturnType<typeof routeContext>, secret: string) {
+function notDisclosed(p: Project, context: ReturnType<typeof routeContext>, secret: string) {
   // A capability query may deny access or give an empty list; it must not return the text.
-  let response: WorkerSuggestion[];
+  let response: ReturnType<Project["suggestions"]>;
   try {
     response = p.suggestions(context);
   } catch {
