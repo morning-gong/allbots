@@ -7,13 +7,25 @@ import { privateDirectory } from "../../host/files.ts";
 import { HOME } from "../../host/home.ts";
 import { answerDraft, draftRevision, draftStatus, prepare, readDraft, startDraft, withIntakeLock } from "./intake.ts";
 import { summarize } from "./summary.ts";
-import { Project, type Config } from "./project.ts";
+import { Project, type Config, type Source } from "./project.ts";
+import {
+  goalStatus,
+  goalStarted,
+  hasGoalDraft,
+  goalProposal,
+  prepareGoal,
+  planGoal,
+  readApprovedPlanning,
+  type ApprovedPlanning,
+} from "./goal-proposal.ts";
 import { capability, resolveRoutes, scheduler } from "./run.ts";
 import { catalog } from "../workbuddy/agent.ts";
 
 const help = `agent-autoloop project capabilities <配置.json>
 agent-autoloop project workbuddy-models [官方 CLI 路径]
 agent-autoloop project draft <项目> <发起入口>
+agent-autoloop project goal-prepare <项目> <owner-envelope.json>
+agent-autoloop project goal-plan <项目> <授权哈希>
 agent-autoloop project answer <项目> <goal|acceptance|manager|budget> <答案.txt>
 agent-autoloop project prepare <项目> <配置.json>
 agent-autoloop project confirm <项目> <确认编号>
@@ -84,9 +96,15 @@ export default async function projectCommand([action, id, extra, last]: string[]
     if (extra !== undefined || last !== undefined) throw new Error(help);
     return show((await import("./timeline.ts")).readTimeline(root));
   }
+  if (action === "goal-prepare") return show(prepareGoal(root, json(extra)));
+  if (action === "goal-plan") return show(await planGoal(root, extra));
+  const goal = hasGoalDraft(root);
+  if (goal && ["draft", "answer", "prepare", "start"].includes(action))
+    throw new Error("Goal draft must use goal-plan and confirm");
   if (action === "draft") return show(startDraft(root, extra));
   const draft = readDraft(root);
-  const started = existsSync(join(root, "project.db"));
+  const started = goal ? goalStarted(root) : existsSync(join(root, "project.db"));
+  if (goal && !started && action === "status") return show(goalStatus(root));
   if (action === "answer") {
     if (started || !draft) throw new Error("请先建立未启动的 draft");
     return show(
@@ -116,13 +134,14 @@ export default async function projectCommand([action, id, extra, last]: string[]
   if (action === "start" || action === "confirm") {
     if (started) throw new Error("项目已启动，请查看 status");
     if (draft && action === "start") throw new Error("草稿须先 prepare，再用 confirm 确认方案");
-    const proposal = draftRevision(draft);
+    const goalPlan = goal ? goalProposal(root, extra) : undefined;
+    const proposal = goalPlan ?? draftRevision(draft);
     if (action === "confirm" && (!proposal || proposal.revision !== extra))
       throw new Error("确认编号不匹配，请查看 status 中的当前方案");
     const config = proposal?.config ?? (json(extra) as Config);
-    const entry = draft?.entry ?? last;
+    const entry = goalPlan?.entry ?? draft?.entry ?? last;
     Project.validate(config);
-    resolveRoutes(config);
+    if (!goalPlan) resolveRoutes(config);
     if (!config.entries.includes(entry)) throw new Error("发起入口未登记");
     const capabilities = await Promise.all(config.routes.map(capability));
     show(capabilities);
@@ -139,20 +158,28 @@ export default async function projectCommand([action, id, extra, last]: string[]
     privateDirectory(root);
     withIntakeLock(root, () => {
       const latest = readDraft(root);
-      if (proposal && draftRevision(latest)?.revision !== proposal.revision)
+      if (goalStarted(root) || (!goalPlan && hasGoalDraft(root)))
+        throw new Error("Project or goal authorization already exists");
+      const approval = goalPlan ? readApprovedPlanning(root, extra) : undefined;
+      if (!goalPlan && proposal && draftRevision(latest)?.revision !== proposal.revision)
         throw new Error("核验期间方案已修改，请确认当前编号");
       if (!proposal && latest) throw new Error("草稿须先 prepare，再用 confirm 确认方案");
-      if (existsSync(join(root, "entry.key"))) throw new Error("项目编号已存在");
+      const key = join(root, "entry.key");
+      if (existsSync(key) && (!goalPlan || readFileSync(key).length !== 32)) throw new Error("项目编号已存在");
       const project = new Project(root);
       try {
-        writeFileSync(join(root, "entry.key"), randomBytes(32), { mode: 0o600, flag: "wx" });
-        project.create(config, { entry, actor: userInfo().username, id: proposal?.revision ?? randomUUID() });
+        if (!existsSync(key)) writeFileSync(key, randomBytes(32), { mode: 0o600, flag: "wx" });
+        const source = { entry, actor: userInfo().username, id: proposal?.revision ?? randomUUID() };
+        // The project core consumes approved planning metadata in the integrated branch.
+        if (approval) (project.create as (c: Config, s: Source, a: ApprovedPlanning) => void)(config, source, approval);
+        else project.create(config, source);
       } finally {
         project.close();
       }
     });
     return show({ id, manager: config.manager, root });
   }
+  if (goal && !started) throw new Error("Goal draft requires explicit planning authorization and confirmation");
   if (draft && !started) {
     if (action === "status") return show(draftStatus(draft));
     throw new Error("草稿等待回答或确认。请先 prepare 并用 confirm 确认当前方案");

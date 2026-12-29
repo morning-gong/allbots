@@ -44,6 +44,7 @@ export function readDraft(root: string): Draft | undefined {
 }
 
 export function startDraft(root: string, entry: string) {
+  if (existsSync(join(root, "goal-intake.json"))) throw new Error("Goal authorization already exists");
   if (existsSync(join(root, "project.db"))) throw new Error("项目已启动，请查看 status");
   const existing = readDraft(root);
   if (existing) {
@@ -53,6 +54,7 @@ export function startDraft(root: string, entry: string) {
   if (!/^[a-z][a-z0-9-]{0,47}$/.test(entry ?? "")) throw new Error("请指定发起入口");
   privateDirectory(root);
   return withIntakeLock(root, () => {
+    if (existsSync(join(root, "goal-intake.json"))) throw new Error("Goal authorization already exists");
     if (existsSync(join(root, "project.db"))) throw new Error("项目已启动，请查看 status");
     const concurrent = readDraft(root);
     if (concurrent) {

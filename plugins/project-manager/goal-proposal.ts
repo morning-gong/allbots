@@ -1,0 +1,487 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout } from "node:timers/promises";
+import { privateDirectory } from "../../host/files.ts";
+import type { Job } from "../../protocol/job.ts";
+import type { Result } from "../../protocol/validate.ts";
+import { createWorker } from "../../worker/worker.ts";
+import { extractPayload } from "./handoff.ts";
+import { readDraft, withIntakeLock } from "./intake.ts";
+import { Project, type Config, type Route, type Task } from "./project.ts";
+import { recoverAttempt } from "./recovery.ts";
+import { capability, resolveRoutes } from "./run.ts";
+
+export type GoalEnvelope = Omit<Config, "tasks" | "direct" | "directTriage"> & {
+  entry: string;
+  maxTasks: number;
+  maxTaskCalls: number;
+  sourceReview?: true;
+};
+export type ApprovedPlanning = {
+  route: Route;
+  result: Result;
+  at: string;
+  revision: string;
+  assignments: { id: string; route: string; reason: string }[];
+  caps: Pick<GoalEnvelope, "maxTasks" | "maxTaskCalls" | "pools" | "tokenBudgets">;
+};
+export type GoalAuthorization = ApprovedPlanning;
+type Candidate = { config: Config; approval: ApprovedPlanning };
+type Draft = {
+  envelope: GoalEnvelope;
+  authorization: string;
+  state: "awaiting-authorization" | "claimed" | "unknown" | "failed" | "rejected" | "awaiting-confirmation";
+  at?: string;
+  candidate?: Candidate;
+  result?: Result;
+  error?: string;
+};
+const file = (root: string) => join(root, "goal-intake.json");
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const words = (v: unknown): v is string => typeof v === "string" && !!v.trim();
+const positive = (v: unknown, max = Number.MAX_SAFE_INTEGER): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= max;
+const id = /^[a-z][a-z0-9-]{0,47}$/;
+function requireThat(condition: unknown, error: string): asserts condition {
+  if (!condition) throw new Error(error);
+}
+function only(value: unknown, fields: string[]): value is Record<string, unknown> {
+  return object(value) && Object.keys(value).every((k) => fields.includes(k));
+}
+const envelopeFields = [
+  "goal",
+  "inputs",
+  "acceptance",
+  "manager",
+  "routes",
+  "pools",
+  "entries",
+  "entry",
+  "maxTasks",
+  "maxTaskCalls",
+  "joint",
+  "humanAcceptance",
+  "finalReview",
+  "reviewRoute",
+  "cashBudget",
+  "maxConcurrent",
+  "workspace",
+  "tokenBudgets",
+  "sourceReview",
+];
+const routeFields = ["id", "app", "model", "use", "pool", "program", "command", "effort", "timeout"];
+const taskFields = ["id", "goal", "input", "dependencies", "outputs", "allowedRoutes", "maxCalls", "route", "reason"];
+const managerOf = (e: GoalEnvelope) => e.routes.find((r) => r.id === e.manager)!;
+const capsOf = (e: GoalEnvelope) => ({
+  maxTasks: e.maxTasks,
+  maxTaskCalls: e.maxTaskCalls,
+  pools: e.pools,
+  tokenBudgets: e.tokenBudgets,
+});
+function configOf(e: GoalEnvelope, tasks: Task[], pools = e.pools): Config {
+  const { entry: _, maxTasks: __, maxTaskCalls: ___, ...base } = e;
+  return { ...base, pools, tasks };
+}
+function planningPrompt(e: GoalEnvelope) {
+  // Only expose route identities and capabilities necessary for the plan, not command lines or credentials.
+  return [
+    "One read-only planning turn. Do not call tools, execute tasks, edit files, or make external actions.",
+    "Return just one JSON object: {tasks:[{id,goal,input,dependencies,outputs,allowedRoutes,maxCalls,route,reason}],pools:{poolId:count}}.",
+    "Each output is {name,contains?,excludes?,firstLine?,equals?} with machine-checkable requirements. Choose exclusively registered routes and obey workspace task IDs. Do not include new route definitions, program names, permissions, source validation commands or any other fields.",
+    "Pools include this call, all proposed task maxCalls and the final review if enabled. Owner confirmation is required before executing any task.",
+    JSON.stringify({
+      goal: e.goal,
+      inputs: e.inputs,
+      acceptance: e.acceptance,
+      manager: e.manager,
+      routes: e.routes
+        .filter((r) => r.id !== e.reviewRoute)
+        .map(({ id, app, model, use, pool }) => ({ id, app, model, use, pool })),
+      caps: capsOf(e),
+      finalReview: e.finalReview,
+      reviewRoute: e.reviewRoute,
+      workspaceTaskIds: e.workspace?.tasks,
+      joint: e.joint,
+      humanAcceptance: e.humanAcceptance,
+    }),
+  ].join("\n");
+}
+function validateEnvelope(value: unknown): GoalEnvelope {
+  requireThat(only(value, envelopeFields), "Unexpected goal envelope field");
+  const e = value as unknown as GoalEnvelope;
+  requireThat(positive(e.maxTasks, 32) && positive(e.maxTaskCalls, 8), "maxTasks must be 1..32 and maxTaskCalls 1..8");
+  requireThat(
+    object(e.pools) &&
+      Object.values(e.pools).every((n) => positive(n, 256)) &&
+      Object.values(e.pools).reduce((a, b) => a + b, 0) <= 512,
+    "Planning requires bounded call pools",
+  );
+  requireThat(
+    Array.isArray(e.routes) && e.routes.length <= 32 && e.routes.every((r) => only(r, routeFields)),
+    "Routes must be fixed owner-approved entries",
+  );
+  requireThat(
+    words(e.entry) && id.test(e.entry) && Array.isArray(e.entries) && e.entries.includes(e.entry),
+    "Owner entry is not registered",
+  );
+  requireThat(
+    words(e.goal) && typeof e.inputs === "string" && words(e.acceptance),
+    "Goal, inputs, acceptance required",
+  );
+  const manager = managerOf(e);
+  requireThat(
+    manager && ["codex", "claude", "antigravity", "workbuddy"].includes(manager.use),
+    "Planner must be a registered subscription-capable route",
+  );
+  requireThat(
+    manager.timeout === undefined || positive(manager.timeout, 10),
+    "Planner timeout must be at most ten minutes",
+  );
+  if (e.workspace) {
+    requireThat(
+      only(e.workspace, ["repository", "base", "tasks"]) &&
+        Array.isArray(e.workspace.tasks) &&
+        e.workspace.tasks.length <= e.maxTasks,
+      "Fixed workspace tasks exceed scope",
+    );
+  }
+  if (e.tokenBudgets)
+    requireThat(
+      object(e.tokenBudgets) && Object.values(e.tokenBudgets).every((b) => only(b, ["limit", "reserve"])),
+      "Token budget contains unknown fields",
+    );
+  // Validate existing owner-controlled configuration before any model sees it. Placeholder tasks are never dispatched.
+  const ids = e.workspace?.tasks ?? ["proposal-placeholder"];
+  const candidateRoutes = e.routes
+    .filter((r) => r.id !== e.reviewRoute && (!e.workspace || ["codex", "claude", "antigravity"].includes(r.use)))
+    .map((r) => r.id);
+  const jointNames = e.joint?.map((j) => j.file) ?? [];
+  const placeholder = ids.map((task, i) => ({
+    id: task,
+    goal: "validate owner envelope",
+    input: "",
+    dependencies: [],
+    allowedRoutes: candidateRoutes,
+    outputs: [
+      { name: "proposal-check-" + i + ".txt", equals: "ok" },
+      ...(i === 0 ? jointNames.map((name) => ({ name, equals: "ok" })) : []),
+    ],
+  }));
+  if (e.sourceReview !== undefined)
+    requireThat(
+      e.sourceReview === true &&
+        e.workspace &&
+        e.finalReview === true &&
+        e.humanAcceptance === true &&
+        e.reviewRoute &&
+        e.routes.some((r) => r.id === e.reviewRoute && ["codex", "claude", "antigravity"].includes(r.use)),
+      "Source review requires an explicitly approved independent route and workspace",
+    );
+  Project.validate(configOf(e, placeholder));
+  const pool = manager.pool;
+  requireThat(
+    e.pools[pool] >= 1 && (!e.tokenBudgets?.[pool] || e.tokenBudgets[pool].limit >= e.tokenBudgets[pool].reserve),
+    "No budget for the single planning call",
+  );
+  requireThat(
+    Buffer.byteLength(planningPrompt(e), "utf8") <= 10000,
+    "Planning inputs exceed the bounded transport; shorten the owner brief",
+  );
+  return e;
+}
+function seal(e: GoalEnvelope, authorization: string, at: string, result: Result, value: unknown): Candidate {
+  requireThat(result.outcome === "done", "Planning did not finish successfully");
+  requireThat(
+    only(value, ["tasks", "pools"]) && Array.isArray(value.tasks) && object(value.pools),
+    "Planner may only return tasks and pools",
+  );
+  const { tasks: rows, pools } = value;
+  requireThat(rows.length >= 1 && rows.length <= e.maxTasks, "Task count exceeds owner envelope");
+  requireThat(
+    Object.keys(pools).length === Object.keys(e.pools).length &&
+      Object.entries(pools).every(([key, n]) => Object.hasOwn(e.pools, key) && positive(n, e.pools[key])),
+    "Proposed pools exceed owner-authorized bounds",
+  );
+  const assigned: ApprovedPlanning["assignments"] = [];
+  const proposed: Task[] = rows.map((row) => {
+    requireThat(
+      only(row, taskFields) &&
+        words(row.id) &&
+        words(row.route) &&
+        words(row.reason) &&
+        positive(row.maxCalls, e.maxTaskCalls) &&
+        Array.isArray(row.allowedRoutes) &&
+        row.allowedRoutes.includes(row.route),
+      "Task route, reason and bounded maxCalls are required; unknown fields forbidden",
+    );
+    requireThat(
+      Array.isArray(row.outputs) &&
+        row.outputs.every((o: unknown) => only(o, ["name", "contains", "excludes", "firstLine", "equals"])),
+      "Output schema contains unknown fields",
+    );
+    const { route, reason, ...task } = row;
+    requireThat(
+      e.routes.some((r) => r.id === route && r.id !== e.reviewRoute),
+      "Unregistered or review-only route",
+    );
+    requireThat(reason.length <= 500, "Route reason too long");
+    assigned.push({ id: row.id, route, reason });
+    return task as unknown as Task;
+  });
+  const config = configOf(e, proposed, pools as Record<string, number>);
+  Project.validate(config);
+  const needed: Record<string, number> = Object.fromEntries(Object.keys(e.pools).map((k) => [k, 0]));
+  const manager = managerOf(e);
+  needed[manager.pool]++;
+  if (config.finalReview) needed[e.routes.find((r) => r.id === (config.reviewRoute ?? config.manager))!.pool]++;
+  for (const a of assigned)
+    needed[e.routes.find((r) => r.id === a.route)!.pool] += proposed.find((t) => t.id === a.id)!.maxCalls!;
+  for (const pool of Object.keys(needed)) {
+    requireThat(
+      config.pools[pool] >= needed[pool],
+      "Proposed pool does not cover planning, proposed task limits and final review",
+    );
+    const cap = e.tokenBudgets?.[pool];
+    if (cap) {
+      const used =
+        pool === manager.pool
+          ? result.usage?.input !== undefined && result.usage?.output !== undefined
+            ? result.usage.input + result.usage.output
+            : cap.reserve
+          : 0;
+      requireThat(
+        used + (needed[pool] - (pool === manager.pool ? 1 : 0)) * cap.reserve <= cap.limit,
+        "Proposed tasks exceed registered Token reservation budget",
+      );
+    }
+  }
+  const receipt: Omit<ApprovedPlanning, "revision"> = {
+    route: manager,
+    result,
+    at,
+    assignments: assigned,
+    caps: capsOf(e),
+  };
+  const revision = digest([authorization, config, receipt]);
+  return { config, approval: { ...receipt, revision } };
+}
+function read(root: string): Draft | undefined {
+  return existsSync(file(root)) ? (JSON.parse(readFileSync(file(root), "utf8")) as Draft) : undefined;
+}
+export function goalStarted(root: string) {
+  const dbPath = join(root, "project.db");
+  if (!existsSync(dbPath)) return false;
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='project'").get();
+    return !!table && !!db.prepare("SELECT id FROM project WHERE id=1").get();
+  } finally {
+    db.close();
+  }
+}
+export function hasGoalDraft(root: string) {
+  return existsSync(file(root));
+}
+function save(root: string, draft: Draft) {
+  const tmp = file(root) + "." + randomUUID();
+  writeFileSync(tmp, JSON.stringify(draft), { mode: 0o600, flag: "wx" });
+  renameSync(tmp, file(root));
+}
+function view(d: Draft) {
+  return {
+    status: d.state,
+    authorization: d.authorization,
+    entry: d.envelope.entry,
+    manager: d.envelope.manager,
+    caps: capsOf(d.envelope),
+    callsAuthorized: 1,
+    goal: d.envelope.goal,
+    acceptance: d.envelope.acceptance,
+    routes: d.envelope.routes.map(({ id, app, model, use, pool }) => ({ id, app, model, use, pool })),
+    ...(d.state === "awaiting-confirmation" && d.candidate
+      ? {
+          revision: d.candidate.approval.revision,
+          config: d.candidate.config,
+          assignments: d.candidate.approval.assignments,
+          planningUsage: d.candidate.approval.result.usage ?? "unknown",
+        }
+      : {}),
+    error: d.error,
+  };
+}
+export function goalStatus(root: string) {
+  const d = read(root);
+  return d && view(d);
+}
+export function prepareGoal(root: string, value: unknown) {
+  const e = validateEnvelope(value);
+  const cfg = configOf(e, []);
+  resolveRoutes(cfg);
+  e.routes = cfg.routes;
+  validateEnvelope(e);
+  const authorization = digest(e);
+  if (!existsSync(root)) privateDirectory(root);
+  return withIntakeLock(root, () => {
+    requireThat(!existsSync(join(root, "project.db")) && !readDraft(root), "Project or manual draft already exists");
+    const prior = read(root);
+    if (prior?.authorization === authorization) return view(prior);
+    requireThat(
+      !prior || prior.state === "awaiting-authorization",
+      "A planning authorization was already consumed; use a new project ID",
+    );
+    const d: Draft = { envelope: e, authorization, state: "awaiting-authorization" };
+    save(root, d);
+    return view(d);
+  });
+}
+function verified(root: string, authorization: string) {
+  const d = read(root);
+  requireThat(
+    d && d.authorization === authorization && digest(d.envelope) === authorization,
+    "Goal authorization hash mismatch",
+  );
+  return d;
+}
+function finish(root: string, authorization: string, result: Result, value: unknown, uncertain = false) {
+  return withIntakeLock(root, () => {
+    const d = verified(root, authorization);
+    if (d.state !== "claimed" && d.state !== "unknown") return d;
+    if (uncertain) {
+      const next: Draft = {
+        ...d,
+        state: "unknown",
+        result,
+        error: "Planning outcome unconfirmed; do not replay this authorization",
+      };
+      save(root, next);
+      return next;
+    }
+    if (result.outcome !== "done") {
+      const next: Draft = {
+        ...d,
+        state: "failed",
+        result,
+        error: "Planning failed; this authorization cannot be replayed",
+      };
+      save(root, next);
+      return next;
+    }
+    try {
+      const candidate = seal(d.envelope, authorization, d.at!, result, value);
+      const next: Draft = { ...d, state: "awaiting-confirmation", candidate, result, error: undefined };
+      save(root, next);
+      return next;
+    } catch (error) {
+      const next: Draft = { ...d, state: "rejected", result, error: String(error).slice(0, 500) };
+      save(root, next);
+      return next;
+    }
+  });
+}
+export function goalProposal(root: string, revision?: string) {
+  const d = read(root);
+  if (!d || d.state !== "awaiting-confirmation" || !d.candidate) return;
+  const { config, approval } = d.candidate;
+  const { revision: saved, ...receipt } = approval;
+  requireThat(
+    d.authorization === digest(d.envelope) && saved === digest([d.authorization, config, receipt]),
+    "Stored goal proposal hash mismatch",
+  );
+  requireThat(revision === undefined || revision === saved, "Goal proposal revision mismatch");
+  Project.validate(config);
+  return { revision: saved, config, entry: d.envelope.entry };
+}
+export function readApprovedPlanning(root: string, revision: string): ApprovedPlanning | undefined {
+  if (!hasGoalDraft(root)) return;
+  requireThat(goalProposal(root, revision), "Goal planning receipt has not been approved for confirmation");
+  return read(root)!.candidate!.approval;
+}
+export async function planGoal(root: string, authorization: string) {
+  requireThat(existsSync(file(root)), "Prepare the owner envelope first");
+  const claim = withIntakeLock(root, () => {
+    requireThat(!existsSync(join(root, "project.db")), "Project already started");
+    const d = verified(root, authorization);
+    if (d.state !== "awaiting-authorization") return { d, fresh: false };
+    const next: Draft = { ...d, state: "claimed", at: new Date().toISOString() };
+    save(root, next);
+    return { d: next, fresh: true };
+  });
+  const d = claim.d,
+    route = managerOf(d.envelope),
+    area = join(root, "goal-planning"),
+    runs = join(area, "runs");
+  if (!claim.fresh) {
+    // A later caller can prove completion from the durable output, but can never launch another planner.
+    if (d.state === "claimed" || d.state === "unknown") {
+      const receipt = await recoverAttempt(join(runs, "1-1"), { task: "@plan", route, input: "{}" }, extractPayload);
+      if (receipt) return view(finish(root, authorization, receipt.result, receipt.payload));
+      return { ...view(d), status: "unknown", error: "No authoritative planning receipt yet; do not replay" };
+    }
+    return view(d);
+  }
+  try {
+    const available = await capability(route);
+    if (!available.available) return view(finish(root, authorization, { outcome: "failed" }, undefined));
+    const cwd = join(area, "workspace");
+    mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    const job: Job = {
+      run: 1,
+      attempt: 1,
+      token: authorization,
+      rule: { name: "goal-plan", cwd, prompt: planningPrompt(d.envelope) },
+      agent: { ...route, name: route.app, access: "read", timeout: route.timeout ?? 5 },
+      session: null,
+      askFirst: [],
+      context: { events: [], answers: [], timers: [], waiting: [], open: [], decided: [] },
+    };
+    let offered = false,
+      settled = false;
+    const worker = createWorker({
+      name: "goal-planner",
+      capacity: 1,
+      managed: {
+        runs,
+        excludedEnv: /^(OPENAI|ANTHROPIC|GOOGLE|GEMINI|AGY)_(API_KEY|BASE_URL|AUTH_TOKEN|API_BASE)$/i,
+        async complete(_run, _token, result, evidence) {
+          const recovered = await recoverAttempt(
+            join(runs, "1-1"),
+            { task: "@plan", route, input: "{}" },
+            extractPayload,
+          );
+          finish(
+            root,
+            authorization,
+            recovered?.result.outcome === "failed" ? recovered.result : result,
+            recovered?.payload ?? extractPayload(evidence.text),
+            evidence.uncertain && !recovered,
+          );
+          settled = true;
+          return undefined;
+        },
+      },
+      hub: {
+        async work({ capacity }) {
+          if (!capacity || offered) return {};
+          offered = true;
+          return { job };
+        },
+        async started() {},
+        async result() {
+          throw new Error("Managed receipt required");
+        },
+      },
+    });
+    const end = Date.now() + (job.agent.timeout! + 1) * 60000;
+    while (!settled && Date.now() < end) {
+      await worker.tick();
+      if (!settled) await setTimeout(120);
+    }
+    if (!settled) finish(root, authorization, { outcome: "failed" }, undefined, true);
+    return view(verified(root, authorization));
+  } catch {
+    return view(finish(root, authorization, { outcome: "failed" }, undefined, true));
+  }
+}
