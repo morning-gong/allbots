@@ -92,7 +92,7 @@ function fakeApp(area: string) {
       'assert.ok(validation.some(([name,text])=>name.endsWith("integration.diff")&&text.includes(tokens.left)&&text.includes(tokens.right)), "need actual combined git diff");',
       'assert.ok(validation.some(([name,text])=>name.endsWith("integration-stdout.log")&&text.includes("combined source fixture passes")), "need real Node test output");',
       'const evidence=Object.entries(artifacts).map(([file,text])=>{assert.equal(typeof text,"string");',
-      "const phrase=text.includes(tokens.left)?tokens.left:text.includes(tokens.right)?tokens.right:text.trim().slice(0,200);",
+      "const phrase=text.includes(tokens.left)?tokens.left:text.includes(tokens.right)?tokens.right:text.trim().slice(0,200).trim();",
       "assert.ok(phrase);return {file,quote:phrase}});",
       'writeFileSync(join(here,"review-evidence.json"),JSON.stringify(evidence));',
       'result={pass:true,report:"all source snapshots and actual validation checked",evidence};',
@@ -208,6 +208,7 @@ test("sourceReview gates final reviewer on real owner validation, supplies full 
       "review cannot reserve until owner registers actual validation",
     );
     assert.equal(project.state().budget.qa.spent, 0);
+    assert.equal(project.state().codeReviewGate?.status, "awaiting-owner-combined-validation");
     assert.equal(existsSync(join(area, "review.entered")), false);
     for (const id of ids) assert.equal(readFileSync(join(paths[id], "same.txt"), "utf8"), sourceFor(id));
     assert.equal(readFileSync(join(repo, "same.txt"), "utf8"), "untouched owner changes");
@@ -232,7 +233,9 @@ test("sourceReview gates final reviewer on real owner validation, supplies full 
         timeout: 90000,
       },
     );
-    assert.ok(registered.trim(), "owner CLI must provide a validation receipt");
+    const validationReceipt = JSON.parse(registered);
+    assert.equal(validationReceipt.passed, true, "owner CLI must run the real combined test");
+    assert.equal(project.state().codeReviewGate?.validationId, validationReceipt.id);
     await tickUntil(() => project.state().status === "awaiting-acceptance");
     const checked = project.state();
     const review = checked.attempts.find((a) => a.task === "@review")!;
@@ -245,13 +248,14 @@ test("sourceReview gates final reviewer on real owner validation, supplies full 
     assert.ok(acceptance);
     // An accepted executor's actual worktree is still editable; never let its changed hash inherit old acceptance.
     writeFileSync(join(paths.left, "same.txt"), sourceFor("left") + "\nchanged after independent review\n");
-    try {
-      project.decide({ ...owner, id: "accept-stale" }, acceptance.id, "accept");
-    } catch {
-      /* rejecting stale evidence is valid */
-    }
+    assert.throws(
+      () => project.decide({ ...owner, id: "accept-stale" }, acceptance.id, "accept"),
+      /validation|changed|review/i,
+    );
     assert.notEqual(project.state().status, "accepted");
     assert.equal(project.state().delivery, undefined);
+    assert.equal(project.state().codeReviewGate?.status, "awaiting-owner-combined-validation");
+    assert.equal(project.state().approvals.find((a) => a.id === acceptance.id)?.decision, "superseded");
     assert.equal(git(checkout, "rev-parse", "HEAD"), expectedHead);
     assert.equal(readFileSync(join(repo, "same.txt"), "utf8"), "untouched owner changes");
     assert.deepEqual(
