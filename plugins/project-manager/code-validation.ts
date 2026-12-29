@@ -61,6 +61,15 @@ const digest = (data: Buffer): Digest => ({
   bytes: data.length,
   sha256: createHash("sha256").update(data).digest("hex"),
 });
+function matchesBlob(bytes: Buffer, oid: string) {
+  const hash = (data: Buffer) =>
+    createHash(oid.length === 40 ? "sha1" : "sha256")
+      .update("blob " + data.length + "\0")
+      .update(data)
+      .digest("hex");
+  // Git's Windows CRLF checkout conversion is reversible. No other content filter is assumed trustworthy here.
+  return hash(bytes) === oid || hash(Buffer.from(bytes.toString("latin1").replaceAll("\r\n", "\n"), "latin1")) === oid;
+}
 const samePath = (a: string, b: string) => relative(a, b) === "";
 const contains = (dir: string, path: string) => {
   const rest = relative(dir, path);
@@ -160,6 +169,10 @@ function snapshot(target: CodeValidationTarget): Snapshot {
       "Tracked source is not a bounded, local regular file",
     );
     const bytes = readBounded(file, MAX_FILE);
+    requireThat(
+      matchesBlob(bytes, info[2]),
+      "Working source does not match the approved Git blob (or reversible CRLF conversion)",
+    );
     total += bytes.length;
     requireThat(bytes.length <= MAX_FILE && total <= MAX_SOURCE, "Source snapshot exceeds validation limits");
     paths.push(path);
@@ -268,7 +281,7 @@ function testEnvironment() {
   return Object.fromEntries(
     Object.entries(process.env).filter(
       ([name]) =>
-        !/^(?:NODE_OPTIONS|NODE_PATH|GIT_.*)$/i.test(name) &&
+        !/^(?:NODE_OPTIONS|NODE_PATH|NODE_TEST_.*|NODE_V8_COVERAGE|NODE_UNIQUE_ID|GIT_.*)$/i.test(name) &&
         !/(?:API[_-]?KEY|AUTH[_-]?TOKEN|API[_-]?TOKEN|ACCESS[_-]?TOKEN|PASSWORD|SECRET|BASE[_-]?URL)/i.test(name),
     ),
   );
@@ -511,8 +524,16 @@ export function verifyCodeValidation(
 }
 
 export function renderValidationEvidence(verified: VerifiedCodeValidation): Record<string, string> {
+  const { checkout: _checkout, repository: _repository, executable: _executable, argv, ...record } = verified.record;
+  // Absolute host locations and non-test arguments stay in the owner-controlled proof, not the model packet.
+  const visible = {
+    ...record,
+    command: argv[0] === "--test" ? ["node", ...argv] : ["node", argv[0]],
+    argumentCount: argv.length,
+    argvSha256: digest(Buffer.from(JSON.stringify(argv))).sha256,
+  };
   return {
-    "integration-validation.json": JSON.stringify(verified.record, null, 2),
+    "integration-validation.json": JSON.stringify(visible, null, 2),
     "integration-stdout.log": verified.stdout || "(complete stdout: empty)",
     "integration-stderr.log": verified.stderr || "(complete stderr: empty)",
     "integration.diff": verified.diff || "(no committed baseline-to-HEAD changes)",

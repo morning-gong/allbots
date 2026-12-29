@@ -69,7 +69,7 @@ async function fixture(run: (request: CodeValidationRequest) => Promise<void>) {
       baseline,
       expectedHead: integratedGit("rev-parse", "HEAD"),
       evidenceDir: join(root, "evidence"),
-      argv: ["green.mjs"],
+      argv: ["green.mjs", "example-private-option"],
       timeoutMs: 5000,
     });
   } finally {
@@ -87,6 +87,11 @@ test("actual success has complete immutable logs and verification fails after ev
     assert.match(proof.stderr, /actual stderr/);
     assert.match(proof.diff, /\+merged integration source/);
     assert.match(renderValidationEvidence(proof)["integration.diff"], /\+merged integration source/);
+    const visible = renderValidationEvidence(proof)["integration-validation.json"];
+    assert.ok(record.argv.includes("example-private-option"));
+    assert.ok(
+      !visible.includes("example-private-option") && !visible.includes("checkout") && !visible.includes("repository"),
+    );
     assert.equal(proof.record.sourceSha256, record.sourceSha256);
     assert.equal(verifyCodeValidation(req.evidenceDir, record.id, { ...req, argv: ["red.mjs"] }), undefined);
     const data = join(req.checkout, "data.txt");
@@ -131,6 +136,12 @@ test("source identity and exact Node command are checked before any user code ru
     const testReq = { ...req, argv: ["--test", "fixture.test.mjs"] };
     const record = await runCodeValidation(testReq);
     assert.equal(record.passed, true, record.reason ?? "Validation did not pass");
-    assert.match(verifyCodeValidation(req.evidenceDir, record.id, testReq)?.stdout ?? "", /real check/);
+    const proof = verifyCodeValidation(req.evidenceDir, record.id, testReq);
+    assert.ok(proof);
+    assert.match(proof.stdout + proof.stderr, /real check/);
+    // A clean-looking status from an assume-unchanged index must not bypass exact Git blob checks.
+    execFileSync("git", ["-C", req.checkout, "update-index", "--assume-unchanged", "data.txt"]);
+    writeFileSync(join(req.checkout, "data.txt"), "hidden local modification");
+    await assert.rejects(runCodeValidation(req), /Git blob/);
   });
 });
