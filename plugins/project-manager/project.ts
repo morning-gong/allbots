@@ -2264,7 +2264,12 @@ export class Project {
       s.managerRetry = { reason: prior?.report ?? prior?.result?.error ?? "负责人调整经理", change };
       s.config.manager = id;
       delete s.review;
-      for (const a of s.approvals.filter((a) => [PLAN, FINAL].includes(a.task) && !a.decision))
+      // A replacement review is not the one the owner previously inspected. Bind human acceptance
+      // to the newly completed review rather than letting a stale approval silently carry forward.
+      delete s.confirmed;
+      delete s.delivery;
+      delete s.evidence;
+      for (const a of s.approvals.filter((a) => [PLAN, FINAL, ACCEPT].includes(a.task) && !a.decision))
         a.decision = "superseded";
       s.status = s.tasks.every((t) => t.route) ? "working" : "planning";
     });
