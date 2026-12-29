@@ -48,12 +48,13 @@ export type Spending = {
   reportedCost?: number;
 };
 const SPENDING = `SELECT COUNT(*) AS rounds,
-  COALESCE(SUM(COALESCE(json_extract(usage, '$.input'), json_extract(usage, '$.cached'), 0) + COALESCE(json_extract(usage, '$.output'), 0)), 0) AS tokens,
+  COALESCE(SUM(MAX(COALESCE(json_extract(usage, '$.input'), 0), COALESCE(json_extract(usage, '$.cached'), 0)) + COALESCE(json_extract(usage, '$.output'), 0)), 0) AS tokens,
   COALESCE(SUM(json_extract(usage, '$.cached')), 0) AS cached,
   COALESCE(SUM(json_extract(usage, '$.cost')), 0) AS cost,
   COUNT(COALESCE(json_extract(usage, '$.input'), json_extract(usage, '$.output'), json_extract(usage, '$.cached'))) AS reportedTokens,
   COUNT(json_extract(usage, '$.cost')) AS reportedCost,
   COALESCE(SUM(CASE WHEN json_extract(usage, '$.input') IS NULL OR json_extract(usage, '$.output') IS NULL
+    OR COALESCE(json_extract(usage, '$.cached'), 0) > COALESCE(json_extract(usage, '$.input'), 0)
     OR EXISTS (SELECT 1 FROM json_each(usage, '$.partial') WHERE value IN ('input', 'output'))
     THEN 1 ELSE 0 END), 0) AS missingTokens,
   COALESCE(SUM(CASE WHEN json_extract(usage, '$.cost') IS NULL

@@ -58,12 +58,13 @@ test("today is the rules' day; each figure says how many rounds didn't report it
   );
 });
 
-test("rounds recorded before input counted the cache don't show a share of more than all of it", () => {
-  // Claude's input once left its cache out while cached took in reads and writes.
+test("legacy input smaller than cache uses the proven token lower bound and is not treated as complete", () => {
+  // Claude's older input excluded its cached tokens; these records cannot prove the exact inclusive amount.
   const old = [ended("2026-11-03T01:00:00Z", { input: 10, output: 2, cached: 60000 })];
   assert.equal(
     spendLine(old, now, "Asia/Shanghai"),
-    "今天      1 轮 · 12 Token · 费用没上报\n最近 7 天 1 轮 · 12 Token · 费用没上报",
+    "今天      1 轮 · 6 万 Token（其中缓存 100%；1 轮未完整上报） · 费用没上报\n" +
+      "最近 7 天 1 轮 · 6 万 Token（其中缓存 100%；1 轮未完整上报） · 费用没上报",
   );
 });
 
