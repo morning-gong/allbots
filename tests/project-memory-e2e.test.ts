@@ -245,7 +245,7 @@ test("owner can revoke sharing immediately during an active attempt but cannot s
           goal: "work",
           input: "",
           dependencies: [],
-          outputs: [{ name: "proof.txt" }],
+          outputs: [{ name: "proof.txt", contains: ["proof"] }],
           allowedRoutes: ["agent"],
         },
       ],
