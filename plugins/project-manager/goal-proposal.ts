@@ -11,6 +11,7 @@ import { extractPayload } from "./handoff.ts";
 import { questionnaire, readDraft, withIntakeLock } from "./intake.ts";
 import { validateMemorySharing, type MemorySharing } from "./memory-view.ts";
 import { validateDynamicIntentPolicy, type DynamicIntentPolicy } from "./dynamic-intent.ts";
+import { validateModelRoutingPolicy, type ModelRoutingPolicy } from "./model-routing.ts";
 import { Project, type Config, type Route, type Task } from "./project.ts";
 import { inspectAttempt } from "./recovery.ts";
 import { capability, resolveRoutes } from "./run.ts";
@@ -22,6 +23,7 @@ export type GoalEnvelope = Omit<Config, "tasks" | "direct" | "directTriage"> & {
   sourceReview?: true;
   memorySharing?: MemorySharing;
   dynamicIntent?: DynamicIntentPolicy;
+  modelRouting?: ModelRoutingPolicy;
 };
 export type ApprovedPlanning = {
   route: Route;
@@ -32,7 +34,11 @@ export type ApprovedPlanning = {
   caps: Pick<GoalEnvelope, "maxTasks" | "maxTaskCalls" | "pools" | "tokenBudgets">;
 };
 export type GoalAuthorization = ApprovedPlanning;
-type GoalConfig = Config & { memorySharing?: MemorySharing; dynamicIntent?: DynamicIntentPolicy };
+type GoalConfig = Config & {
+  memorySharing?: MemorySharing;
+  dynamicIntent?: DynamicIntentPolicy;
+  modelRouting?: ModelRoutingPolicy;
+};
 type Candidate = { config: GoalConfig; approval: ApprovedPlanning };
 type Draft = {
   envelope: GoalEnvelope;
@@ -88,6 +94,7 @@ const envelopeFields = [
   "sourceReview",
   "memorySharing",
   "dynamicIntent",
+  "modelRouting",
 ];
 const routeFields = ["id", "app", "model", "use", "pool", "program", "command", "effort", "timeout"];
 const taskFields = ["id", "goal", "input", "dependencies", "outputs", "allowedRoutes", "maxCalls", "route", "reason"];
@@ -114,6 +121,26 @@ function validateOwnerDynamicIntent(e: GoalEnvelope) {
     "Automatic task expansion exceeds owner task or registered call-pool limits",
   );
 }
+function ownerTaskRoutes(e: GoalEnvelope) {
+  const policy = e.modelRouting;
+  return e.routes.filter(
+    (route) =>
+      route.id !== e.reviewRoute &&
+      (!policy ||
+        (policy.allowedRoutes.includes(route.id) &&
+          (!policy.lockedRoute || route.id === policy.lockedRoute) &&
+          (!policy.lockedModel || route.model === policy.lockedModel))),
+  );
+}
+function validateOwnerRouting(e: GoalEnvelope) {
+  validateModelRoutingPolicy(e.modelRouting, e.routes, e.reviewRoute);
+  if (!e.modelRouting || !e.dynamicIntent?.autoAdd) return;
+  const allowed = new Set(ownerTaskRoutes(e).map((route) => route.id));
+  requireThat(
+    e.dynamicIntent.autoAdd.routes.every((route) => allowed.has(route)),
+    "Automatic task routes conflict with the owner model-routing allowlist or lock",
+  );
+}
 // Before the DAG exists, collect only the owner-named IDs that the final proposal must include.
 // The shared validator checks policy structure, grants and task IDs. No placeholder is executable.
 function memoryTaskIds(policy: unknown): string[] {
@@ -135,16 +162,15 @@ function planningPrompt(e: GoalEnvelope) {
     "One read-only planning turn. Do not call tools, execute tasks, edit files, or make external actions.",
     "Return just one JSON object: {tasks:[{id,goal,input,dependencies,outputs,allowedRoutes,maxCalls,route,reason}],pools:{poolId:count}}.",
     "Each output is {name,contains?,excludes?,firstLine?,equals?} with machine-checkable requirements. Choose exclusively registered routes and obey workspace task IDs. Do not include new route definitions, program names, permissions, source validation commands or any other fields.",
-    "Dynamic-intent policy is owner-controlled; do not return or modify it.",
+    "Dynamic-intent and model-routing policies are owner-controlled; do not return or modify them.",
     "Pools include this call, all proposed task maxCalls and the final review if enabled. Owner confirmation is required before executing any task.",
     JSON.stringify({
       goal: e.goal,
       inputs: e.inputs,
       acceptance: e.acceptance,
       manager: e.manager,
-      routes: e.routes
-        .filter((r) => r.id !== e.reviewRoute)
-        .map(({ id, app, model, use, pool }) => ({ id, app, model, use, pool })),
+      // Planning and independent-review roles remain fixed. Only expose eligible executor identities for tasks.
+      routes: ownerTaskRoutes(e).map(({ id, app, model, use, pool }) => ({ id, app, model, use, pool })),
       caps: capsOf(e),
       finalReview: e.finalReview,
       reviewRoute: e.reviewRoute,
@@ -205,8 +231,9 @@ function validateEnvelope(value: unknown): GoalEnvelope {
   const ids = declared.length ? declared : ["proposal-placeholder"];
   validateMemorySharing({ tasks: ids.map((id) => ({ id })), memorySharing: e.memorySharing });
   validateOwnerDynamicIntent(e);
-  const candidateRoutes = e.routes
-    .filter((r) => r.id !== e.reviewRoute && (!e.workspace || ["codex", "claude", "antigravity"].includes(r.use)))
+  validateOwnerRouting(e);
+  const candidateRoutes = ownerTaskRoutes(e)
+    .filter((r) => !e.workspace || ["codex", "claude", "antigravity"].includes(r.use))
     .map((r) => r.id);
   const jointNames = e.joint?.map((j) => j.file) ?? [];
   const placeholder = ids.map((task, i) => ({
@@ -256,6 +283,7 @@ function seal(e: GoalEnvelope, authorization: string, at: string, result: Result
     "Proposed pools exceed owner-authorized bounds",
   );
   const assigned: ApprovedPlanning["assignments"] = [];
+  const ownerRoutes = new Set(ownerTaskRoutes(e).map((route) => route.id));
   const proposed: Task[] = rows.map((row) => {
     requireThat(
       only(row, taskFields) &&
@@ -274,8 +302,8 @@ function seal(e: GoalEnvelope, authorization: string, at: string, result: Result
     );
     const { route, reason, ...task } = row;
     requireThat(
-      e.routes.some((r) => r.id === route && r.id !== e.reviewRoute),
-      "Unregistered or review-only route",
+      ownerRoutes.has(row.route) && row.allowedRoutes.every((id) => typeof id === "string" && ownerRoutes.has(id)),
+      "Unregistered, review-only, or owner model-routing-disallowed route",
     );
     requireThat(reason.length <= 500, "Route reason too long");
     assigned.push({ id: row.id, route, reason });
@@ -285,6 +313,7 @@ function seal(e: GoalEnvelope, authorization: string, at: string, result: Result
   // The plan must contain every owner-approved reader and target task. Model output cannot extend the policy.
   validateMemorySharing({ tasks: config.tasks, memorySharing: e.memorySharing });
   validateDynamicIntentPolicy(config.dynamicIntent, config);
+  validateModelRoutingPolicy(config.modelRouting, config.routes, config.reviewRoute);
   Project.validate(config);
   const needed: Record<string, number> = Object.fromEntries(Object.keys(e.pools).map((k) => [k, 0]));
   const manager = managerOf(e);
@@ -352,6 +381,7 @@ function view(d: Draft, root: string) {
     caps: capsOf(d.envelope),
     memorySharing: d.envelope.memorySharing,
     dynamicIntent: d.envelope.dynamicIntent,
+    modelRouting: d.envelope.modelRouting,
     callsAuthorized: 1,
     goal: d.envelope.goal,
     acceptance: d.envelope.acceptance,
@@ -502,7 +532,33 @@ export function goalProposal(root: string, revision?: string) {
     "Stored dynamic-intent policy differs from the owner-authorized envelope",
   );
   validateDynamicIntentPolicy(config.dynamicIntent, config);
-  Project.validate(config);
+  validateOwnerRouting(d.envelope);
+  requireThat(
+    JSON.stringify(config.modelRouting) === JSON.stringify(d.envelope.modelRouting),
+    "Stored model-routing policy differs from the owner-authorized envelope",
+  );
+  validateModelRoutingPolicy(config.modelRouting, config.routes, config.reviewRoute);
+  // Confirmation is a local check, not another planning call. Reconstruct the candidate from the original
+  // authorized envelope and the already recorded assignments. A rehashed file still cannot install new routes,
+  // broaden owner locks or budget caps, or change other owner-controlled configuration.
+  requireThat(
+    approval.assignments.length === config.tasks.length &&
+      new Set(approval.assignments.map((a) => a.id)).size === config.tasks.length,
+    "Stored goal assignments are incomplete or duplicated",
+  );
+  const rows = config.tasks.map((task) => {
+    const assignment = approval.assignments.find((a) => a.id === task.id);
+    requireThat(assignment, "Stored goal assignment is missing");
+    return { ...task, route: assignment.route, reason: assignment.reason };
+  });
+  const resealed = seal(d.envelope, d.authorization, approval.at, approval.result, {
+    tasks: rows,
+    pools: config.pools,
+  });
+  requireThat(
+    resealed.approval.revision === saved,
+    "Stored goal candidate changed owner-authorized fields or assignments",
+  );
   return { revision: saved, config, entry: d.envelope.entry };
 }
 export function readApprovedPlanning(root: string, revision: string): ApprovedPlanning | undefined {
