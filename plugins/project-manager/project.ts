@@ -26,7 +26,7 @@ import {
   type CodeValidationBinding,
   type CodeValidationPreparation,
 } from "./source-review.ts";
-import { captureSourceEvidence } from "./source-evidence.ts";
+import { captureSourceEvidence, verifySourceEvidence } from "./source-evidence.ts";
 
 export type Route = {
   id: string;
@@ -809,6 +809,17 @@ export class Project {
   }
   state() {
     const s = this.read();
+    // Persisted projects from before attempt binding may have accepted code without any proof. Never export such
+    // a legacy snapshot; the next mutating scheduler tick invalidates the unsupported acceptance in storage.
+    if (
+      s.tasks.some(
+        (t) => codingTask(s.config, t.id) && t.accepted && !acceptedCodingAttempt(s.config, s.tasks, s.attempts, t),
+      )
+    ) {
+      delete s.delivery;
+      delete s.evidence;
+      s.status = "blocked";
+    }
     return {
       ...s,
       budget: tally(s),
@@ -989,6 +1000,35 @@ export class Project {
         } catch {
           s.inputs.pop();
           this.invalidateCodeReview(s);
+          return false;
+        }
+      }
+      if (decision === "accept" && s.config.workspace && !s.config.sourceReview) {
+        // Even the legacy/manual source-review mode must not use an old human approval for a different tree.
+        const workspace = s.config.workspace;
+        const stale = s.tasks.find((t) => {
+          if (!workspace.tasks.includes(t.id)) return false;
+          const attempt = acceptedCodingAttempt(s.config, s.tasks, s.attempts, t);
+          return !attempt || !verifySourceEvidence(this.root, workspace, attempt, attempt.sourceSha256!);
+        });
+        if (stale) {
+          s.inputs.pop();
+          this.invalidateCodeReview(s);
+          for (const task of affected(s, stale)) {
+            delete task.accepted;
+            delete task.acceptedRun;
+            delete task.reuse;
+          }
+          stale.problem =
+            "The accepted worktree changed; submit a new requirement version and re-run it from the pinned base.";
+          approve(s, {
+            kind: "quality",
+            task: stale.id,
+            question: "Coding source changed after its accepted attempt. Submit a new task version before delivery.",
+            evidence: { reason: stale.problem },
+            options: [{ id: "pause", quality: "Preserve old worktree and await an explicit task revision", calls: 0 }],
+            recommendation: "pause",
+          });
           return false;
         }
       }
@@ -1226,6 +1266,12 @@ export class Project {
   }
   claim() {
     return this.change((s) => {
+      if (
+        s.tasks.some(
+          (t) => codingTask(s.config, t.id) && t.accepted && !acceptedCodingAttempt(s.config, s.tasks, s.attempts, t),
+        )
+      )
+        evaluate(s);
       for (const approval of s.approvals.filter((a) => a.kind === "budget" && !a.decision)) {
         const selected = route(s, roleRoute(s, approval.task));
         const latest = this.budgetApproval(s, selected, approval.task);

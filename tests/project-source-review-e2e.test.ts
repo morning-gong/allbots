@@ -540,8 +540,8 @@ test("four-question goal, lost old coding receipt, scoped revision, budget appro
         ["left", 1],
         ["right", 1],
         ["left", 2],
-        ["join", 1],
-        ["@review", 4],
+        ["join", 2],
+        ["@review", 5],
       ],
     );
     assert.equal(final.inputs.filter((i) => i.kind === "update").length, 1);

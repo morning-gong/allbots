@@ -265,3 +265,54 @@ test("waiting for combined code validation is an owner action, not a manager-ans
       false,
     );
   }));
+
+test("a manual-only coding project still rejects old acceptance for a changed worktree", () =>
+  fixture((p, root) => {
+    const repository = join(root, "repo");
+    mkdirSync(repository);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repository, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    git("init", "-q");
+    writeFileSync(join(repository, "code.txt"), "base\n");
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "base",
+    );
+    const base = git("rev-parse", "HEAD");
+    const c: Config = {
+      ...config(),
+      direct: true,
+      humanAcceptance: true,
+      workspace: { repository, base, tasks: ["one"] },
+      pools: { p: 3 },
+    };
+    p.create(c, owner("start"));
+    const a = p.claim()!;
+    const cwd = isolatedCwd(repository, join(root, "runs", a.run + "-1"), base);
+    writeFileSync(join(cwd, "code.txt"), "candidate\n");
+    p.receive(a.run, { outcome: "done" }, { artifact: { "one.txt": "ok" } }, "started");
+    const approval = p.state().approvals.find((x) => x.kind === "acceptance" && !x.decision)!;
+    assert.ok(approval);
+    writeFileSync(join(cwd, "code.txt"), "changed after review\n");
+    assert.throws(() => p.decide(owner("stale"), approval.id, "accept"), /Source|validation/i);
+    assert.equal(p.state().delivery, undefined);
+    assert.equal(p.state().tasks[0].accepted, undefined);
+    assert.equal(p.state().approvals.find((a) => a.id === approval.id)?.decision, "superseded");
+    p.update(owner("revise"), "one", 1, { goal: "current checkout", outputs: task("one").outputs });
+    const b = p.claim()!;
+    assert.equal(b.version, 2);
+    const fresh = isolatedCwd(repository, join(root, "runs", b.run + "-1"), base);
+    writeFileSync(join(fresh, "code.txt"), "current\n");
+    p.receive(b.run, { outcome: "done" }, { artifact: { "one.txt": "ok" } }, "started");
+    const confirm = p.state().approvals.find((x) => x.kind === "acceptance" && !x.decision)!;
+    p.decide(owner("fresh"), confirm.id, "accept");
+    assert.equal(p.state().status, "accepted");
+  }));
