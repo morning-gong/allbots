@@ -129,23 +129,29 @@ test("durable preclaim makes a read/publish collision one winner before the actu
     const writing = post(aw.publish!.url, aw.publish!.token, request);
     await g.entered;
     const [pending] = f.audit(request.id);
+    assert.deepEqual(f.history(), []);
+    readGate.release();
+    const readResult = await oldRead;
+    const readReplay = await post(dw.url, dw.token, { id: request.id, kind: "snapshot" });
+    const conflict = await post(dw.publish!.url, dw.publish!.token, { ...request, text: "Racing different bytes" });
+    assert.equal(f.calls(), 0);
+    g.release();
+    const written = await writing;
+    // On the old implementation this exact ordering produced a successful read plus a 409 write
+    // *despite* a real committed checkpoint. Drain both requests before asserting the race result.
+    assert.deepEqual(
+      [readResult.status, written.status],
+      [409, 200],
+      "The effectful write must own the audit identity before commit",
+    );
+    assert.equal(readReplay.status, 409);
+    assert.equal(conflict.status, 409);
+    assert.ok(pending);
     assert.equal(pending.state, "pending-publication");
     assert.equal(pending.kind, "checkpoint-publish");
     assert.equal(pending.requestedSha256, hash(request.text));
     assert.equal(pending.resultRevision, null);
     assert.equal(pending.resultBytes, null);
-    assert.deepEqual(f.history(), []);
-    readGate.release();
-    assert.equal((await oldRead).status, 409);
-    assert.equal((await post(dw.url, dw.token, { id: request.id, kind: "snapshot" })).status, 409);
-    assert.equal(
-      (await post(dw.publish!.url, dw.publish!.token, { ...request, text: "Racing different bytes" })).status,
-      409,
-    );
-    assert.equal(f.calls(), 0);
-    g.release();
-    const written = await writing;
-    assert.equal(written.status, 200);
     assert.equal(f.calls(), 1);
     assert.equal(f.history().length, 1);
     assert.equal(f.history()[0].checkpointId, written.value.data.checkpointId);
@@ -161,6 +167,48 @@ test("durable preclaim makes a read/publish collision one winner before the actu
     await a.close();
     await b.close();
     await direct.close();
+    await f.close();
+  }
+});
+
+test("a failed acknowledgement after store commit is unconfirmed and exact retry repairs the same receipt", async () => {
+  const f = fixture();
+  let throwOnce = true;
+  const svc = createMemoryAccess(f.root, {
+    ...f.callbacks,
+    publishCheckpoint: (scope, request) => {
+      const d = f.commit(scope, request);
+      if (throwOnce) {
+        throwOnce = false;
+        throw Error("Committed before acknowledgement failed");
+      }
+      return d;
+    },
+  });
+  try {
+    await svc.ready();
+    const grant = svc.grant(f.state.attempts[0])!,
+      request = body("unconfirmed");
+    assert.ok((await post(grant.publish!.url, grant.publish!.token, request)).status >= 400);
+    assert.equal(f.history().length, 1);
+    const descriptor = f.history()[0];
+    const [pending] = f.audit(request.id);
+    assert.equal(pending.state, "publication-unconfirmed");
+    assert.equal(pending.resultRevision, null);
+    assert.equal(
+      (await post(grant.publish!.url, grant.publish!.token, { ...request, text: "Changed request" })).status,
+      409,
+    );
+    assert.equal(f.calls(), 1);
+    const reconciled = await post(grant.publish!.url, grant.publish!.token, request);
+    assert.equal(reconciled.status, 200);
+    assert.deepEqual(reconciled.value.data, descriptor);
+    assert.equal(f.history().length, 1);
+    assert.equal(f.calls(), 2);
+    assert.equal(f.audit(request.id).length, 1);
+    assert.equal(f.audit(request.id)[0].state, "ok");
+  } finally {
+    await svc.close();
     await f.close();
   }
 });
