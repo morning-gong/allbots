@@ -1148,7 +1148,8 @@ export class Project {
       s.config.finalReview &&
       route(s, roleRoute(s, FINAL)).pool === r.pool &&
       id !== FINAL &&
-      !s.attempts.some((a) => a.task === FINAL && a.version === this.finalVersion(s))
+      s.review !== true &&
+      !s.attempts.some((a) => a.task === FINAL && a.version === this.finalVersion(s) && a.status !== "done")
         ? 1
         : 0;
     const deficit = pool.reserved + pool.spent + final + 1 - pool.limit;
