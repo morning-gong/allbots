@@ -9,7 +9,7 @@ import { chargedTokens, mergeUsage, type Result } from "../../protocol/validate.
 import { createWorker } from "../../worker/worker.ts";
 import { extractPayload } from "./handoff.ts";
 import { questionnaire, readDraft, withIntakeLock } from "./intake.ts";
-import { validateMemorySharing, type MemorySharing } from "./memory-view.ts";
+import { memoryPolicyRequirements, validateMemorySharing, type MemorySharing } from "./memory-view.ts";
 import { validateDynamicIntentPolicy, type DynamicIntentPolicy } from "./dynamic-intent.ts";
 import { validateModelRoutingPolicy, type ModelRoutingPolicy } from "./model-routing.ts";
 import { Project, type Config, type Route, type Task } from "./project.ts";
@@ -141,28 +141,17 @@ function validateOwnerRouting(e: GoalEnvelope) {
     "Automatic task routes conflict with the owner model-routing allowlist or lock",
   );
 }
-// Before the DAG exists, collect only the owner-named IDs that the final proposal must include.
-// The shared validator checks policy structure, grants and task IDs. No placeholder is executable.
-function memoryTaskIds(policy: unknown): string[] {
-  if (!object(policy) || !object(policy.readers)) return [];
-  requireThat(Object.keys(policy.readers).length <= 64, "Memory reader limit exceeded");
-  const names = new Set<string>();
-  for (const [reader, grant] of Object.entries(policy.readers)) {
-    names.add(reader);
-    if (object(grant) && Array.isArray(grant.tasks)) {
-      requireThat(grant.tasks.length <= 64, "Memory target grant limit exceeded");
-      for (const target of grant.tasks) if (typeof target === "string") names.add(target);
-    }
-  }
-  return [...names];
-}
 function planningPrompt(e: GoalEnvelope) {
   // Only expose route identities and capabilities necessary for the plan, not command lines or credentials.
+  const memory = memoryPolicyRequirements(e.memorySharing);
+  const checkpointOutputs = Object.keys(memory.checkpointOutputs).length ? memory.checkpointOutputs : undefined;
   return [
     "One read-only planning turn. Do not call tools, execute tasks, edit files, or make external actions.",
     "Return just one JSON object: {tasks:[{id,goal,input,dependencies,outputs,allowedRoutes,maxCalls,route,reason}],pools:{poolId:count}}.",
     "Each output is {name,contains?,excludes?,firstLine?,equals?} with machine-checkable requirements. Choose exclusively registered routes and obey workspace task IDs. Do not include new route definitions, program names, permissions, source validation commands or any other fields.",
-    "Dynamic-intent and model-routing policies are owner-controlled; do not return or modify them.",
+    checkpointOutputs
+      ? "Memory-sharing, dynamic-intent and model-routing policies are owner-controlled; do not return or modify them. Include every requiredMemoryTaskId and assign each requiredCheckpointOutputs name exactly to its specified task as an ordinary checked output."
+      : "Dynamic-intent and model-routing policies are owner-controlled; do not return or modify them.",
     "Pools include this call, all proposed task maxCalls and the final review if enabled. Owner confirmation is required before executing any task.",
     JSON.stringify({
       goal: e.goal,
@@ -175,7 +164,8 @@ function planningPrompt(e: GoalEnvelope) {
       finalReview: e.finalReview,
       reviewRoute: e.reviewRoute,
       workspaceTaskIds: e.workspace?.tasks,
-      requiredMemoryTaskIds: e.memorySharing ? memoryTaskIds(e.memorySharing) : undefined,
+      requiredMemoryTaskIds: e.memorySharing ? memory.taskIds : undefined,
+      requiredCheckpointOutputs: checkpointOutputs,
       joint: e.joint,
       humanAcceptance: e.humanAcceptance,
     }),
@@ -226,27 +216,45 @@ function validateEnvelope(value: unknown): GoalEnvelope {
       "Token budget contains unknown fields",
     );
   // Validate existing owner-controlled configuration before any model sees it. Placeholder tasks are never dispatched.
-  const declared = [...new Set([...(e.workspace?.tasks ?? []), ...memoryTaskIds(e.memorySharing)])];
+  const memory = memoryPolicyRequirements(e.memorySharing);
+  const declared = [...new Set([...(e.workspace?.tasks ?? []), ...memory.taskIds])];
   requireThat(declared.length <= e.maxTasks, "Owner-named workspace and memory tasks exceed maxTasks");
   const ids = declared.length ? declared : ["proposal-placeholder"];
-  validateMemorySharing({ tasks: ids.map((id) => ({ id })), memorySharing: e.memorySharing });
   validateOwnerDynamicIntent(e);
   validateOwnerRouting(e);
   const candidateRoutes = ownerTaskRoutes(e)
     .filter((r) => !e.workspace || ["codex", "claude", "antigravity"].includes(r.use))
     .map((r) => r.id);
   const jointNames = e.joint?.map((j) => j.file) ?? [];
-  const placeholder = ids.map((task, i) => ({
-    id: task,
-    goal: "validate owner envelope",
-    input: "",
-    dependencies: [],
-    allowedRoutes: candidateRoutes,
-    outputs: [
-      { name: "proposal-check-" + i + ".txt", equals: "ok" },
-      ...(i === 0 ? jointNames.map((name) => ({ name, equals: "ok" })) : []),
-    ],
-  }));
+  // Place each checkpoint-required output on its actual owner placeholder. Joint references to those same files
+  // must not create a second owner. Generated fallback names may never collide (including case) with owner names.
+  const checkpointOwner = new Map<string, { task: string; name: string }>();
+  for (const [task, outputs] of Object.entries(memory.checkpointOutputs))
+    for (const name of outputs) checkpointOwner.set(name.toLowerCase(), { task, name });
+  const usedNames = new Set([...checkpointOwner.keys(), ...jointNames.map((name) => name.toLowerCase())]);
+  const placeholder = ids.map((task, i) => {
+    const outputs = new Set(memory.checkpointOutputs[task] ?? []);
+    for (const name of jointNames) {
+      const publisher = checkpointOwner.get(name.toLowerCase());
+      requireThat(!publisher || publisher.name === name, "Joint and checkpoint output names must agree exactly");
+      if ((publisher?.task ?? ids[0]) === task) outputs.add(name);
+    }
+    if (!outputs.size) {
+      let suffix = 0,
+        name = `proposal-check-${i}.txt`;
+      while (usedNames.has(name.toLowerCase())) name = `proposal-check-${i}-${++suffix}.txt`;
+      usedNames.add(name.toLowerCase());
+      outputs.add(name);
+    }
+    return {
+      id: task,
+      goal: "validate owner envelope",
+      input: "",
+      dependencies: [],
+      allowedRoutes: candidateRoutes,
+      outputs: [...outputs].map((name) => ({ name, equals: "ok" })),
+    };
+  });
   if (e.sourceReview !== undefined)
     requireThat(
       e.sourceReview === true &&
@@ -525,6 +533,10 @@ export function goalProposal(root: string, revision?: string) {
     "Stored goal proposal hash mismatch",
   );
   requireThat(revision === undefined || revision === saved, "Goal proposal revision mismatch");
+  requireThat(
+    JSON.stringify(config.memorySharing) === JSON.stringify(d.envelope.memorySharing),
+    "Stored memory-sharing policy differs from the owner-authorized envelope",
+  );
   validateMemorySharing({ tasks: config.tasks, memorySharing: config.memorySharing });
   validateOwnerDynamicIntent(d.envelope);
   requireThat(

@@ -3,13 +3,18 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { MAX_MEMORY_CLAIMS, verifyMemoryClaim, type MemoryClaim } from "./memory-claims.ts";
+import { checkpointName } from "./memory-checkpoint.ts";
 
 export type MemorySharing = {
   enabled: true;
-  readers?: Record<string, { tasks: string[]; source?: true }>;
+  readers?: Record<string, { tasks: string[]; source?: true; checkpoints?: true }>;
   summaries?: true;
+  checkpointPublishers?: Record<string, string[]>;
 };
-type MemoryConfig = { tasks: readonly { id: string }[]; memorySharing?: unknown };
+type MemoryConfig = {
+  tasks: readonly { id: string; outputs?: readonly { name: string }[] }[];
+  memorySharing?: unknown;
+};
 const ID = /^[a-z][a-z0-9-]{0,47}$/;
 const FILE = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -20,6 +25,8 @@ export const MEMORY_HISTORY = 128;
 export const MEMORY_TASK_LIMIT = 128;
 const MAX_READERS = 64;
 const MAX_GRANTS = 64;
+const MAX_CHECKPOINT_PUBLISHERS = 64;
+const MAX_CHECKPOINT_NAMES = 4;
 const SECTION_LIMIT = { tasks: 128, attempts: 128, incidents: 128, decisions: 128, artifacts: 256 };
 const SECTION_BYTES = { tasks: 24_000, attempts: 10_000, incidents: 8_000, decisions: 6_000, artifacts: 14_000 };
 const IDEA_LIMIT = 128;
@@ -36,50 +43,125 @@ function required(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-export function validateMemorySharing(config: MemoryConfig): void {
-  const policy = config.memorySharing;
-  if (policy === undefined) return;
+/** Owner-only pre-DAG validation: fully check policy structure and collect the exact task/output requirements.
+ * This does not authorize publication or prove that a not-yet-existing DAG contains the named outputs. */
+export function memoryPolicyRequirements(policy: unknown): {
+  taskIds: string[];
+  checkpointOutputs: Record<string, string[]>;
+} {
+  const taskIds = new Set<string>();
+  const checkpointOutputs: Record<string, string[]> = Object.create(null);
+  if (policy === undefined) return { taskIds: [], checkpointOutputs };
   required(
     plainRecord(policy) &&
       own(policy, "enabled") &&
       policy.enabled === true &&
-      Object.keys(policy).every((k) => k === "enabled" || k === "readers" || k === "summaries") &&
+      Reflect.ownKeys(policy).every(
+        (k) => k === "enabled" || k === "readers" || k === "summaries" || k === "checkpointPublishers",
+      ) &&
       (!own(policy, "summaries") || policy.summaries === true),
-    "Memory sharing requires explicit owner policy {enabled:true, readers?..., summaries?:true}",
+    "Memory sharing requires explicit owner policy {enabled:true, readers?..., summaries?:true, checkpointPublishers?...}",
   );
+  if (policy.readers !== undefined) {
+    required(
+      own(policy, "readers") && plainRecord(policy.readers) && Object.keys(policy.readers).length <= MAX_READERS,
+      "Invalid memory readers",
+    );
+    for (const [reader, grant] of Object.entries(policy.readers)) {
+      required(ID.test(reader), "Memory reader must be a registered task ID");
+      required(
+        plainRecord(grant) &&
+          Reflect.ownKeys(grant).every((key) => key === "tasks" || key === "source" || key === "checkpoints") &&
+          own(grant, "tasks") &&
+          Array.isArray(grant.tasks) &&
+          grant.tasks.length > 0 &&
+          grant.tasks.length <= MAX_GRANTS &&
+          new Set(grant.tasks).size === grant.tasks.length &&
+          Array.from(grant.tasks).every(
+            (target) => typeof target === "string" && ID.test(target) && target !== reader,
+          ) &&
+          (grant.source === undefined || (own(grant, "source") && grant.source === true)) &&
+          (!own(grant, "checkpoints") || grant.checkpoints === true),
+        "Memory grant requires exact other registered task IDs and optional explicit source:true / checkpoints:true",
+      );
+      taskIds.add(reader);
+      for (const target of grant.tasks) taskIds.add(target);
+    }
+  }
+  if (own(policy, "checkpointPublishers")) {
+    const publishers = policy.checkpointPublishers;
+    required(
+      plainRecord(publishers) && Object.keys(publishers).length <= MAX_CHECKPOINT_PUBLISHERS,
+      "Invalid memory checkpoint publishers",
+    );
+    // Real output ownership is case-insensitively unique across the DAG, though permission matches the exact name.
+    const names = new Set<string>();
+    for (const [publisher, allowed] of Object.entries(publishers)) {
+      required(ID.test(publisher), "Memory checkpoint publisher must be a registered task ID");
+      required(
+        Array.isArray(allowed) &&
+          allowed.length > 0 &&
+          allowed.length <= MAX_CHECKPOINT_NAMES &&
+          Array.from(allowed).every((name) => typeof name === "string" && checkpointName(name)),
+        "Memory checkpoint publishing requires 1..4 exact safe ordinary output names",
+      );
+      for (const name of allowed) {
+        const folded = name.toLowerCase();
+        required(!names.has(folded), "Memory checkpoint output names must have unique ownership");
+        names.add(folded);
+      }
+      taskIds.add(publisher);
+      checkpointOutputs[publisher] = [...allowed];
+    }
+  }
+  return { taskIds: [...taskIds], checkpointOutputs };
+}
+
+/** Actual project validation is mandatory after planning and on owner policy change. */
+export function validateMemorySharing(config: MemoryConfig): void {
+  if (config.memorySharing === undefined) return;
+  const requirements = memoryPolicyRequirements(config.memorySharing);
   const ids = new Set(config.tasks.map((t) => t.id));
   required(
     config.tasks.length <= MEMORY_TASK_LIMIT && ids.size === config.tasks.length && [...ids].every((id) => ID.test(id)),
     "Memory sharing task limit or invalid task ID",
   );
-  if (policy.readers === undefined) return;
-  required(plainRecord(policy.readers) && Object.keys(policy.readers).length <= MAX_READERS, "Invalid memory readers");
-  for (const [reader, grant] of Object.entries(policy.readers)) {
-    required(ID.test(reader) && ids.has(reader), "Memory reader must be a registered task");
-    required(
-      plainRecord(grant) &&
-        Object.keys(grant).every((key) => key === "tasks" || key === "source") &&
-        own(grant, "tasks") &&
-        Array.isArray(grant.tasks) &&
-        grant.tasks.length > 0 &&
-        grant.tasks.length <= MAX_GRANTS &&
-        new Set(grant.tasks).size === grant.tasks.length &&
-        grant.tasks.every(
-          (target) => typeof target === "string" && ID.test(target) && target !== reader && ids.has(target),
-        ) &&
-        (grant.source === undefined || (own(grant, "source") && grant.source === true)),
-      "Memory grant requires exact other registered task IDs and optional explicit source:true",
-    );
-  }
+  required(
+    requirements.taskIds.every((id) => ids.has(id)),
+    "Memory policy must name registered tasks",
+  );
+  if (!Object.keys(requirements.checkpointOutputs).length) return;
+  const owners = new Map<string, { task: string; name: string }[]>();
+  for (const task of config.tasks)
+    for (const out of task.outputs ?? []) {
+      if (typeof out?.name !== "string") continue;
+      const key = out.name.toLowerCase();
+      owners.set(key, [...(owners.get(key) ?? []), { task: task.id, name: out.name }]);
+    }
+  for (const [publisher, outputs] of Object.entries(requirements.checkpointOutputs))
+    for (const name of outputs) {
+      const matches = owners.get(name.toLowerCase());
+      required(
+        matches?.length === 1 && matches[0].task === publisher && matches[0].name === name,
+        "Memory checkpoint publisher must own each exact declared output name",
+      );
+    }
 }
 
-export function memoryGrant(config: MemoryConfig, reader: string): { tasks: string[]; source?: true } | undefined {
+export function memoryGrant(
+  config: MemoryConfig,
+  reader: string,
+): { tasks: string[]; source?: true; checkpoints?: true } | undefined {
   validateMemorySharing(config);
   if (!ID.test(reader) || !config.tasks.some((t) => t.id === reader)) return;
   const policy = config.memorySharing as MemorySharing | undefined;
   if (!policy?.enabled || !policy.readers || !own(policy.readers, reader)) return;
   const grant = policy.readers[reader];
-  return { tasks: [...grant.tasks], ...(grant.source && { source: true }) };
+  return {
+    tasks: [...grant.tasks],
+    ...(grant.source && { source: true }),
+    ...(grant.checkpoints && { checkpoints: true }),
+  };
 }
 
 type Objective = { text?: string; redacted?: true; truncated?: true };
