@@ -52,6 +52,7 @@ function fake(area: string) {
       JSON.stringify(ideaText) +
       ');assert.equal(get("/idea/mode"),"manager");result={action:"add",report:"One independent bounded fact sheet; no existing task changed",newTask:{id:"gamma",goal:"Independent fact sheet",input:"",dependencies:[],outputs:[{name:"gamma.txt",equals:"ready gamma"}],allowedRoutes:["worker"],maxCalls:1},route:"worker"}}}',
     'else{assert.ok(token&&url);assert.ok(!raw.includes(token));assert.equal(get("/version"),1);',
+    "assert.ok(!raw.includes(" + JSON.stringify(ownerText.split("\n")[0]) + "));",
     'const post=async(body)=>{const r=await fetch(url,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(body)});return {status:r.status,data:await r.json()}};',
     'writeFileSync(join(here,task+".lease"),JSON.stringify({url,token}),{mode:0o600,flag:"wx"});',
     'const initial={id:"initial-"+task,kind:"suggestions"}, before=await post(initial);assert.equal(before.status,200);assert.deepEqual(before.data.data,[]);',
@@ -170,15 +171,13 @@ test("live owner suggestions and manager auto-add flow through authenticated CLI
       assert.ok(
         ready(),
         JSON.stringify({
-          attempts: project!
-            .state()
-            .attempts.map((a) => ({
-              run: a.run,
-              task: a.task,
-              status: a.status,
-              outcome: a.result?.outcome,
-              error: a.result?.error,
-            })),
+          attempts: project!.state().attempts.map((a) => ({
+            run: a.run,
+            task: a.task,
+            status: a.status,
+            outcome: a.result?.outcome,
+            error: a.result?.error,
+          })),
           approvals: project!.state().approvals,
           ideas: project!.state().ideas?.map((i) => ({ id: i.request.id, status: i.status, detail: i.detail })),
           markers: readdirSync(area).filter((f) => !f.endsWith(".lease")),
@@ -302,6 +301,7 @@ test("live owner suggestions and manager auto-add flow through authenticated CLI
     assert.equal(alpha[0].state, "ok");
     assert.equal(alpha[0].kind, "suggestions");
     assert.ok(!auditText.includes(ownerText));
+    assert.ok(ownerText.split("\n").every((line) => !auditText.includes(line)));
     for (const lease of leases) assert.ok(!auditText.includes(lease.token));
     assert.equal(parse(submit(managerIdea, alternate)).key, second.key);
     assert.equal(project.state().ideas?.length, 2);
