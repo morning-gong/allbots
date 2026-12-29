@@ -136,3 +136,10 @@ node scripts/project-manager-demo.ts ./autoloop-single --run --single
 - Existing direct projects remain unchanged; opt in with `"directTriage": true`. After a failed task, one manager diagnosis per task version may prescribe a changed retry under existing task and pool limits. It cannot declare the artifact accepted, change the model, or replay an unknown attempt. If diagnosis fails, ordinary approval remains.
 - Optional `"tokenBudgets": {"pool-id": {"limit": 100000, "reserve": 10000}}` adds a token reservation gate to the existing call limit. Known input + output counts are charged once; incomplete measurements retain at least the reservation estimate. Cached input is reported separately, not counted twice. Provider-reported USD is accounting evidence, not a cash charge or a spending authorization. The estimate cannot guarantee that a single launch never exceeds the token limit; subsequent launches require approval when the limit is reached.
 - After initial planning, an authenticated project input with `kind: "add-task"`, a complete `task` and a registered `route` adds a task. An authenticated update may include `patch.dependencies`. The graph is validated within the state transaction, including cycles and missing dependencies; changed dependencies invalidate old outputs and downstream work. Direct mode is still single-task. This is an owner-authorized dynamic task extension, not unrestricted model-generated splitting.
+
+
+### 持久化运行时间线
+
+用 agent-autoloop project timeline <项目> 查看按 run 编号整理的当前持久化快照：任务版本、路线、依赖版本、预留/未知/终态、终态回执结果及未决审批。它不包含完整提示词、交付物或原始日志，也不启动模型、执行网络请求、补记回执或更改项目状态。预留并不等于模型正在运行；未知状态不要在无法核实原会话及终态证据时直接重派。
+
+设计参考：[T3 Code 子代理时间轴](https://t3.codes/docs/subagents)（[MIT](https://github.com/pingdotgg/t3code)）和 [Orca 调度尝试与终态区分](https://orca.dev/docs/cli/orchestration)（[MIT](https://github.com/stablyai/orca)）。这里独立实现简化的 CLI 快照，不复制外部代码，也不声称提供实时推送、完整事件溯源或自动恢复。

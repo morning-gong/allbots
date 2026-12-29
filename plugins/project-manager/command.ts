@@ -20,6 +20,7 @@ agent-autoloop project confirm <项目> <确认编号>
 agent-autoloop project start <项目> <已确认配置.json> <发起入口>
 agent-autoloop project status <项目>
 agent-autoloop project progress <项目>
+agent-autoloop project timeline <项目>
 agent-autoloop project gmail <login|check|open|sync|watch> [参数]
 agent-autoloop project run <项目> [--watch|--tick]
 agent-autoloop project grant <项目> <入口>
@@ -79,6 +80,10 @@ export default async function projectCommand([action, id, extra, last]: string[]
     return show({ installed: target });
   }
   const root = rootFor(id);
+  if (action === "timeline") {
+    if (extra !== undefined || last !== undefined) throw new Error(help);
+    return show((await import("./timeline.ts")).readTimeline(root));
+  }
   if (action === "draft") return show(startDraft(root, extra));
   const draft = readDraft(root);
   const started = existsSync(join(root, "project.db"));
