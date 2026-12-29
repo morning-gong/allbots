@@ -14,6 +14,7 @@ import {
 } from "./handoff.ts";
 import { validateWorkspace, type ProjectWorkspace } from "./project-workspace.ts";
 import {
+  bindCodeValidation,
   captureCodeInputs,
   codeReviewFiles,
   type CodeValidationBinding,
@@ -588,7 +589,12 @@ function evaluate(s: State) {
       task: ACCEPT,
       question: "各项检查已通过，是否接受交付？",
       evidence: s.config.sourceReview
-        ? { files: Object.keys(files), codeValidation: s.codeValidation?.id, sourceBinding: s.codeValidation?.sha256 }
+        ? {
+            files: Object.keys(files),
+            codeValidation: s.codeValidation?.id,
+            sourceBinding: s.codeValidation?.sha256,
+            validationProof: s.codeValidation?.proofSha256,
+          }
         : Object.keys(files),
       options: [
         { id: "accept", quality: "接受当前交付", calls: 0 },
@@ -668,12 +674,7 @@ export class Project {
       if (config.finalReview)
         reserve(config.routes.find((r) => r.id === (config.reviewRoute ?? config.manager))!.pool, 1);
       requireThat(
-        Object.entries(required).every(
-          ([pool, count]) =>
-            count <= config.pools[pool] &&
-            (!config.tokenBudgets?.[pool] ||
-              count * config.tokenBudgets[pool].reserve <= config.tokenBudgets[pool].limit),
-        ),
+        Object.entries(required).every(([pool, count]) => count <= config.pools[pool]),
         "Approved budget cannot cover the planned initial tasks, planning and review",
       );
     }
@@ -806,8 +807,13 @@ export class Project {
           !s.attempts.some((a) => a.status !== "done"),
         "Current coding tasks must be finished before recording integration evidence",
       );
-      if (!sourceInput(s, source, "code-validation", { data: { id, sha256: preparation.sha256 } })) return;
-      const binding = { ...preparation, id };
+      const binding = bindCodeValidation(this.root, preparation, id);
+      if (
+        !sourceInput(s, source, "code-validation", {
+          data: { id, sha256: preparation.sha256, proofSha256: binding.proofSha256 },
+        })
+      )
+        return;
       codeReviewFiles(this.root, s.config, s.tasks, s.attempts, binding);
       s.codeValidation = binding;
       for (const approval of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision))
@@ -936,7 +942,7 @@ export class Project {
           requireThat(
             binding &&
               s.review === true &&
-              s.attempts.findLast((a) => a.task === FINAL)?.codeReviewBinding === binding.sha256,
+              s.attempts.findLast((a) => a.task === FINAL)?.codeReviewBinding === binding.proofSha256,
             "No matching code review",
           );
           codeReviewFiles(this.root, s.config, s.tasks, s.attempts, binding);
@@ -1345,7 +1351,7 @@ export class Project {
         outputs: task?.outputs.filter((o) => !passes(o, task!.reuse?.[o.name])) ?? [],
         dependencyVersions: Object.fromEntries(deps.map((d) => [d.id, d.version])),
         goal: task?.goal ?? s.config.goal,
-        ...(codeFiles && { codeReviewBinding: s.codeValidation!.sha256 }),
+        ...(codeFiles && { codeReviewBinding: s.codeValidation!.proofSha256 }),
         input: task
           ? JSON.stringify(
               executorPacket({
@@ -1669,7 +1675,7 @@ export class Project {
         let codeFiles: Record<string, string> | undefined;
         if (s.config.sourceReview) {
           try {
-            requireThat(s.codeValidation && a.codeReviewBinding === s.codeValidation.sha256, "Stale code review");
+            requireThat(s.codeValidation && a.codeReviewBinding === s.codeValidation.proofSha256, "Stale code review");
             codeFiles = codeReviewFiles(this.root, s.config, s.tasks, s.attempts, s.codeValidation);
           } catch {
             this.invalidateCodeReview(s);

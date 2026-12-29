@@ -20,14 +20,16 @@ test("CLI goal planner consumes exactly one authorization, rejects stale hashes,
       'if(process.argv.includes("models")){console.log("fixture\\tFixture model");process.exit(0);}',
       'const request=JSON.parse(arg("-p").split("\\n").at(-1));',
       'if(arg("--mode")!=="plan")throw Error("unexpected edit approval");',
-      'appendFileSync(join(dirname(fileURLToPath(import.meta.url)),"runs.txt"),request.goal+"\\n");',
+      'appendFileSync(join(dirname(fileURLToPath(import.meta.url)),"runs.txt"),(request.task?"task:"+request.task:request.artifacts?"review":request.goal)+"\\n");',
       'const task=(id,dependencies=[])=>({id,goal:"draft",input:"",dependencies,outputs:[{name:id+".txt",equals:"ok"}],allowedRoutes:["manager"],maxCalls:1,route:"manager",reason:"one bounded call"});',
       'const plan={tasks:[task("a")],pools:{p:3}};',
+      'if(request.goal==="dag"&&!request.artifacts) {plan.tasks=[task("a"),task("b",["a"])];plan.pools.p=4;}',
       'if(request.goal==="cycle")plan.tasks=[task("a",["b"]),task("b",["a"])];',
       'if(request.goal==="escape")plan.routes=[{id:"injected",use:"command"}];',
       'if(request.goal==="over")plan.pools.p=99;',
       "await new Promise(r=>setTimeout(r,300));",
-      'console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",conversation_id:"fixture",response:JSON.stringify(plan),usage:{input_tokens:10,output_tokens:20}}}));',
+      'const payload=request.task ? {artifact:{[request.task+".txt"]:"ok"},report:"task complete"} : request.artifacts ? {pass:true,report:"all accepted"} : plan;',
+      'console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",conversation_id:"fixture",response:JSON.stringify(payload),usage:{input_tokens:10,output_tokens:20}}}));',
     ].join("\n"),
     { mode: 0o755 },
   );
@@ -67,6 +69,7 @@ test("CLI goal planner consumes exactly one authorization, rejects stale hashes,
     maxTaskCalls: 1,
     routes: [{ id: "manager", app: "fixture", use: "antigravity", program, pool: "p", timeout: 1 }],
     pools: { p: 4 },
+    ...(goal === "dag" && { tokenBudgets: { p: { limit: 150, reserve: 40 } } }),
     finalReview: true,
   });
   const envelopePath = join(home, "owner.json");
@@ -147,6 +150,37 @@ test("CLI goal planner consumes exactly one authorization, rejects stale hashes,
     writeFileSync(join(recovered, "exit-1"), "0");
     assert.equal(call("goal-plan", "recover", saved.authorization).status, "awaiting-confirmation");
     assert.deepEqual(count(), ["good", "cycle", "escape", "over"]);
+
+    const graph = prepare("graph", "dag");
+    const candidate = call("goal-plan", "graph", graph.authorization);
+    assert.equal(candidate.status, "awaiting-confirmation");
+    assert.equal(existsSync(join(root("graph"), "project.db")), false);
+    assert.notEqual(cli("run", "graph").status, 0);
+    const confirmed = cli("confirm", "graph", candidate.revision);
+    assert.equal(confirmed.status, 0, confirmed.stderr);
+    const started = call("status", "graph");
+    assert.equal(started.status, "working");
+    assert.equal(started.attempts.length, 1);
+    assert.equal(started.attempts[0].task, "@plan");
+    assert.equal(started.attempts[0].status, "done");
+    assert.equal(started.budget.p.spent, 1);
+    assert.equal(started.budget.p.inputTokens.reported, 10);
+    assert.equal(started.budget.p.tokenBudget.spent, 30);
+    assert.equal(started.tasks[0].route, "manager");
+    assert.notEqual(cli("confirm", "graph", candidate.revision).status, 0);
+    for (let i = 0; i < 4 && call("status", "graph").status !== "accepted"; i++) {
+      const run = cli("run", "graph");
+      assert.equal(run.status, 0, run.stderr);
+    }
+    const finished = call("status", "graph");
+    assert.equal(finished.status, "accepted", JSON.stringify(finished));
+    assert.deepEqual(
+      finished.attempts.map((a: { task: string }) => a.task),
+      ["@plan", "a", "b", "@review"],
+    );
+    assert.deepEqual(finished.attempts[2].dependencyVersions, { a: 1 });
+    assert.equal(finished.budget.p.spent, 4);
+    assert.deepEqual(count().slice(-4), ["dag", "task:a", "task:b", "review"]);
   } finally {
     rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }

@@ -250,7 +250,7 @@ function seal(e: GoalEnvelope, authorization: string, at: string, result: Result
         pool === manager.pool
           ? result.usage?.input !== undefined && result.usage?.output !== undefined
             ? result.usage.input + result.usage.output
-            : cap.reserve
+            : Math.max(cap.reserve, (result.usage?.input ?? 0) + (result.usage?.output ?? 0))
           : 0;
       requireThat(
         used + (needed[pool] - (pool === manager.pool ? 1 : 0)) * cap.reserve <= cap.limit,

@@ -12,7 +12,7 @@ export type CodeValidationPreparation = {
   sources: SourceIdentity[];
   sha256: string;
 };
-export type CodeValidationBinding = CodeValidationPreparation & { id: string };
+export type CodeValidationBinding = CodeValidationPreparation & { id: string; proofSha256: string };
 
 function requireThat(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -60,6 +60,23 @@ export function validationDir(root: string) {
   return join(root, "code-validation");
 }
 
+function proofDigest(verified: NonNullable<ReturnType<typeof verifyCodeValidation>>) {
+  // The durable project binding fixes the *actual* verified record and its raw logs/diff, not the JSON file's own hashes.
+  return createHash("sha256")
+    .update(JSON.stringify([verified.record, verified.stdout, verified.stderr, verified.diff]))
+    .digest("hex");
+}
+
+export function bindCodeValidation(
+  root: string,
+  preparation: CodeValidationPreparation,
+  id: string,
+): CodeValidationBinding {
+  const verified = verifyCodeValidation(validationDir(root), id, preparation.target);
+  requireThat(verified, "Missing, failed or modified validation evidence");
+  return { ...preparation, id, proofSha256: proofDigest(verified) };
+}
+
 export function captureCodeInputs(
   root: string,
   config: Config,
@@ -100,6 +117,10 @@ export function codeReviewFiles(
   );
   const verified = verifyCodeValidation(validationDir(root), saved.id, actual.target);
   requireThat(verified, "Combined code test is missing, failed, changed, or no longer matches the actual checkout");
+  requireThat(
+    proofDigest(verified) === saved.proofSha256,
+    "Validation record or original evidence changed after it was registered",
+  );
   const latest = capture(root, config, tasks, attempts);
   requireThat(
     JSON.stringify(latest.sources) === JSON.stringify(actual.sources),

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { localActor } from "./local-actor.ts";
 import type { Project } from "./project.ts";
 import { validationDir } from "./source-review.ts";
 import { runCodeValidation } from "./code-validation.ts";
@@ -42,7 +42,7 @@ export async function codeValidationCommand(
   if (!receipt.passed) throw new Error("Combined validation did not pass; no review was authorized");
   // Rechecks the actual candidate and all component worktrees before attaching the record.
   project.registerCodeValidation(
-    { entry: project.state().config.entries[0], actor: userInfo().username, id: randomUUID() },
+    { entry: project.state().config.entries[0], actor: localActor(), id: randomUUID() },
     preparation,
     receipt.id,
   );

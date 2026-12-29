@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { localActor } from "./local-actor.ts";
 import { join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { privateDirectory } from "../../host/files.ts";
@@ -169,7 +169,7 @@ export default async function projectCommand([action, id, extra, last]: string[]
       const project = new Project(root);
       try {
         if (!existsSync(key)) writeFileSync(key, randomBytes(32), { mode: 0o600, flag: "wx" });
-        const source = { entry, actor: userInfo().username, id: proposal?.revision ?? randomUUID() };
+        const source = { entry, actor: localActor(), id: proposal?.revision ?? randomUUID() };
         project.create(config, source, approval);
       } finally {
         project.close();
@@ -198,7 +198,7 @@ export default async function projectCommand([action, id, extra, last]: string[]
       if (token.length !== key.length || !timingSafeEqual(Buffer.from(token), Buffer.from(key)))
         throw new Error("入口密钥不正确");
       const data = json(last);
-      const source = { entry: extra, actor: userInfo().username, id: data.id };
+      const source = { entry: extra, actor: localActor(), id: data.id };
       if (data.kind === "update") project.update(source, data.task, data.version, data.patch);
       else if (data.kind === "add-task") project.addTask(source, data.task, data.route);
       else if (data.kind === "decision") project.decide(source, data.approval, data.decision);
