@@ -651,3 +651,33 @@ test("automatic addition checks the actual alternate pool and preserves its exis
     );
   }
 });
+
+test("cached-only and inconsistent usage cannot fund a model-routed automatic addition with an underestimated reservation", () => {
+  for (const [usage, charged] of [
+    [{ cached: 2000 }, 2000],
+    [{ input: 100, cached: 2000, output: 50 }, 2050],
+  ] as const)
+    withProject(
+      ({ project: p }) => {
+        offlineCapabilities(p);
+        const first = claim(p, "a", offline);
+        assert.equal(first.tokenReservation, 400);
+        p.receive(first.run, { outcome: "done", usage }, { artifact: { "a.txt": "original-a" } }, "started");
+        assert.equal(p.state().budget.e.tokenBudget?.spent, charged);
+        const key = submit(p, request("cached-usage-add"));
+        const item = advise(p, key, addition("new-one"), offline);
+        assert.equal(item.status, "awaiting-decision");
+        assert.equal(
+          p.state().tasks.some((t) => t.id === "new-one"),
+          false,
+        );
+        assert.equal(p.state().budget.e.tokenBudget?.limit, 3000);
+      },
+      {
+        tasks: [task("a")],
+        dynamicIntent: autoPolicy,
+        modelRouting: { ...routingPolicy, priors: { exec: { ...routingPolicy.priors!.exec, tokens: 400 } } },
+        tokenBudgets: { e: { limit: 3000, reserve: 400 } },
+      },
+    );
+});

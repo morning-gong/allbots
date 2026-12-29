@@ -1,4 +1,5 @@
 // Owner-authorized, deterministic recommendation only. No capability probe, model call, budget mutation or route change.
+import { chargedTokens, usageMeasured, usageReported } from "../../protocol/validate.ts";
 import type { Attempt, Output, Project, Route } from "./project.ts";
 
 export type RoutingState = Pick<
@@ -408,25 +409,15 @@ function history(s: Readonly<RoutingState>, target: Work, route: Route, p: Model
   let reportedLowerBound: number | undefined;
   const tokens = entries.flatMap(({ a }) => {
     const u = a.result?.usage;
-    if (
-      a.launch !== "started" ||
-      !u ||
-      !finite(u.input) ||
-      !finite(u.output) ||
-      u.input < 0 ||
-      u.output < 0 ||
-      u.partial?.some((f) => f === "input" || f === "output")
-    ) {
-      const partial = [u?.input, u?.output].filter((n): n is number => finite(n) && n >= 0);
-      if (partial.length)
-        reportedLowerBound = Math.max(
-          reportedLowerBound ?? 0,
-          partial.reduce((sum, n) => sum + n, 0),
-        );
-      return [];
-    }
-    const amount = u.input + u.output;
-    return finite(amount) ? [amount] : [];
+    // Keep the estimator and the authoritative ledger on the same accounting basis. Cached
+    // tokens are part of input; cached-only/partial/contradictory old reports are lower bounds,
+    // never complete measurements or an invented zero-token invocation.
+    const amount = chargedTokens(u, 0);
+    if (a.launch === "started" && usageMeasured(u, "input") && usageMeasured(u, "output") && finite(amount))
+      return [amount];
+    if ((["input", "output", "cached"] as const).some((field) => usageReported(u, field) !== undefined))
+      reportedLowerBound = Math.max(reportedLowerBound ?? 0, amount);
+    return [];
   });
   return {
     quality,

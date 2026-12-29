@@ -2,6 +2,7 @@
 // never from a model name which sounds stronger, a synthetic score, or a new unverified route.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Usage } from "../protocol/validate.ts";
 import type { Attempt, Route } from "../plugins/project-manager/project.ts";
 import {
   recommendModelRoute,
@@ -273,6 +274,39 @@ test("hard task-call, pool, final review and token reservations are preserved, i
   });
   assert.equal(decide(s, locked).status, "blocked");
   assert.ok(decide(s, locked).reasons.includes("task-calls"));
+});
+
+test("cached-only and inconsistent legacy usage retain the same conservative token lower bounds as the budget ledger", () => {
+  const locked = { ...policy, allowedRoutes: ["fast"], lockedRoute: "fast" };
+  const cases: [Usage, number][] = [
+    [{ cached: 2000 }, 2000],
+    [{ input: 100, cached: 2000, output: 50 }, 2050],
+    [{ input: 100, cached: 2000, output: 50, partial: ["output" as const] }, 2050],
+    [{ input: 1000, cached: 800, output: 100, partial: ["output" as const] }, 1100],
+  ];
+  for (const [usage, charge] of cases) {
+    const s = state();
+    history(s, fast, 3);
+    for (const a of s.attempts) a.result!.usage = { ...usage };
+    const limit = charge * 3 + 1000;
+    s.config.tokenBudgets = { small: { limit, reserve: 400 } };
+    s.budget.small.tokenBudget = { limit, reserve: 400, spent: charge * 3, reserved: 0, estimatedAttempts: 3 };
+    const result = decide(s, locked);
+    const c = candidate(result, "fast");
+    assert.equal(c.tokens.source, "reservation");
+    assert.equal(c.tokens.unknown, 3);
+    assert.equal(c.tokens.reportedLowerBound, charge);
+    assert.equal(c.tokens.value, charge);
+    assert.equal(c.budget?.tokens?.nextReservation, charge);
+    assert.equal(result.status, "blocked");
+    assert.ok(c.reasons.includes("pool-tokens"));
+  }
+  const s = state();
+  history(s, fast, 3);
+  for (const a of s.attempts) a.result!.usage = { input: 2000, cached: 1500, output: 100 };
+  const measured = candidate(decide(s, locked), "fast");
+  assert.equal(measured.tokens.source, "measured");
+  assert.equal(measured.tokens.value, 2100, "cached input is a subset, not a duplicate charge");
 });
 
 test("uncertain/running or held task, unaccepted dependency, and coding capability restrict reroute boundaries", () => {
