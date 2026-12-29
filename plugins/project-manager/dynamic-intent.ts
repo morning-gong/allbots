@@ -1,6 +1,7 @@
 // Pure idea advice: the caller owns authentication, accounting, durable state and atomic application.
 // A model reply is a proposed contract, never an executable instruction or authority.
 import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
 import type { ApprovedPlanning, Config, Output, Task } from "./project.ts";
 
 export type DynamicIntentPolicy = {
@@ -16,6 +17,7 @@ export type UserIdeaRequest = {
   baseVersion?: number;
   mode: "manager" | "suggestion";
   supersedes?: string[];
+  priority?: number;
 };
 export type IdeaRevision = Pick<Task, "goal" | "outputs"> & {
   input?: string;
@@ -56,7 +58,7 @@ export type IdeaBasis = {
 export type IdeaConflictOption = { id: string; task: string; baseVersion: number; patch: IdeaRevision; reason: string };
 export type IdeaAdvice =
   | { action: "none"; report: string }
-  | { action: "add"; report: string; newTask: Task; route: string; affected?: string[] }
+  | { action: "add"; report: string; newTask: Task; route: string; affected?: string[]; coding?: true }
   | { action: "revise"; report: string; task: string; baseVersion: number; patch: IdeaRevision; affected?: string[] }
   | { action: "conflict"; report: string; affected: string[]; options: IdeaConflictOption[] };
 export type IdeaProposal = {
@@ -73,7 +75,8 @@ const ID = /^[a-z][a-z0-9-]{0,47}$/;
 const IDEA_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,119}$/;
 const FILE = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
 const DIGEST = /^[a-f0-9]{64}$/;
-const MANAGED_TEXT_ROUTES = new Set(["codex", "claude", "antigravity", "workbuddy"]);
+const CODING_ROUTES = new Set(["codex", "claude", "antigravity"]);
+const MANAGED_TEXT_ROUTES = new Set([...CODING_ROUTES, "workbuddy"]);
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const only = (v: unknown, keys: readonly string[]): v is Record<string, unknown> =>
   object(v) &&
@@ -104,6 +107,35 @@ function canonical(v: unknown): unknown {
 const stable = (v: unknown) => JSON.stringify(canonical(v));
 const sha = (v: unknown) => createHash("sha256").update(stable(v)).digest("hex");
 export const dynamicIdeaLimit = (policy?: DynamicIntentPolicy) => policy?.maxIdeas ?? DEFAULT_MAX_IDEAS;
+// Preserve omitted priority in saved inputs and hashes for compatibility with historic proposals.
+export const ideaPriority = (request: Pick<UserIdeaRequest, "priority">): number => request.priority ?? 0;
+export const supportsCodingRoute = (use: string): boolean => CODING_ROUTES.has(use);
+
+// Pure eligibility, not an authorization and not a filesystem check. The persisted Project config must
+// already have a real pinned Git workspace; prospective and final append revalidate it against Git.
+export function codingAdditionAvailable(config: IdeaGraph["config"]): boolean {
+  const w = config.workspace;
+  return (
+    !config.direct &&
+    config.sourceReview === true &&
+    config.finalReview === true &&
+    config.humanAcceptance === true &&
+    !!w &&
+    words(w.repository) &&
+    isAbsolute(w.repository) &&
+    typeof w.base === "string" &&
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(w.base) &&
+    Array.isArray(w.tasks) &&
+    w.tasks.length > 0 &&
+    w.tasks.every((id) => typeof id === "string" && ID.test(id)) &&
+    unique(w.tasks) &&
+    typeof config.reviewRoute === "string" &&
+    config.reviewRoute !== config.manager &&
+    config.routes.some(
+      (r) => r.id === config.reviewRoute && supportsCodingRoute(r.use) && Object.hasOwn(config.pools, r.pool),
+    )
+  );
+}
 
 export function validateDynamicIntentPolicy(
   policy: unknown,
@@ -139,11 +171,12 @@ export function validateDynamicIntentPolicy(
 
 export function validateUserIdea(value: unknown, graph: IdeaGraph): UserIdeaRequest {
   required(
-    only(value, ["id", "text", "targetTask", "baseVersion", "mode", "supersedes"]) &&
+    only(value, ["id", "text", "targetTask", "baseVersion", "mode", "supersedes", "priority"]) &&
       typeof value.id === "string" &&
       IDEA_ID.test(value.id) &&
       words(value.text, 4000) &&
-      (value.mode === "manager" || value.mode === "suggestion"),
+      (value.mode === "manager" || value.mode === "suggestion") &&
+      (value.priority === undefined || (nonnegative(value.priority) && value.priority <= 10)),
     "Invalid user idea",
   );
   const target = value.targetTask,
@@ -324,7 +357,7 @@ function taskAt(graph: IdeaGraph, idValue: unknown, version: unknown): IdeaTask 
   required(found && !found.cancelled && found.version === version, "Stale or unregistered idea target");
   return found;
 }
-function checkNew(value: unknown, route: unknown, graph: IdeaGraph): Task {
+function checkNew(value: unknown, route: unknown, graph: IdeaGraph, coding = false): Task {
   const c = graph.config;
   required(!c.direct, "Direct project cannot expand tasks");
   required(
@@ -348,7 +381,19 @@ function checkNew(value: unknown, route: unknown, graph: IdeaGraph): Task {
     value.allowedRoutes.every((id) => id !== c.reviewRoute && c.routes.some((r) => r.id === id)),
     "Idea route is unregistered or reviewer-only",
   );
-  required(!c.workspace?.tasks.includes(value.id), "Idea cannot grant editing to a new workspace task");
+  required(!c.workspace?.tasks.includes(value.id), "Proposed task is already listed in workspace scope");
+  if (coding) {
+    required(
+      codingAdditionAvailable(c),
+      "Coding addition requires the existing pinned workspace and independent source review",
+    );
+    required(
+      value.allowedRoutes.every((id) =>
+        c.routes.some((r) => r.id === id && supportsCodingRoute(r.use) && Object.hasOwn(c.pools, r.pool)),
+      ),
+      "Coding addition requires only registered editing-capable routes",
+    );
+  }
   const deps = value.dependencies;
   required(
     deps.every((id) => id !== value.id && graph.tasks.some((t) => t.id === id && !t.cancelled)),
@@ -370,7 +415,14 @@ function allowAutoAdd(
 ): boolean {
   const auto = graph.config.dynamicIntent?.autoAdd,
     t = advice.newTask;
-  if (!auto || !counters || !nonnegative(counters.autoTasks) || !nonnegative(counters.autoCalls) || graph.config.direct)
+  if (
+    advice.coding === true ||
+    !auto ||
+    !counters ||
+    !nonnegative(counters.autoTasks) ||
+    !nonnegative(counters.autoCalls) ||
+    graph.config.direct
+  )
     return false;
   return (
     t.dependencies.length === 0 &&
@@ -408,10 +460,16 @@ export function validateManagerIdeaAdvice(
     advice = { action: "none", report: value.report };
   } else if (value.action === "add") {
     required(
-      idea.mode === "manager" && !idea.targetTask && only(value, ["action", "report", "newTask", "route", "affected"]),
+      idea.mode === "manager" &&
+        !idea.targetTask &&
+        only(value, ["action", "report", "newTask", "route", "affected", "coding"]),
       "Suggestion or targeted idea cannot expand tasks",
     );
-    const newTask = checkNew(value.newTask, value.route, graph);
+    required(
+      value.coding === undefined || value.coding === true,
+      "Coding grant is an explicit true-only proposal marker",
+    );
+    const newTask = checkNew(value.newTask, value.route, graph, value.coding === true);
     affected = [newTask.id];
     exactAffected(value.affected, affected);
     advice = {
@@ -419,6 +477,7 @@ export function validateManagerIdeaAdvice(
       report: value.report,
       newTask,
       route: value.route as string,
+      ...(value.coding === true && { coding: true as const }),
       ...(value.affected !== undefined && { affected }),
     };
   } else if (value.action === "revise") {
