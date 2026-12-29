@@ -445,3 +445,40 @@ test("unknown idea attempt reserves budget across restart, never replays and can
     assert.equal(p.state().attempts.filter((x) => x.task === key).length, 1);
   });
 });
+
+test("explicit input authorization and idea count are enforced independently of the manager", () => {
+  withProject(
+    ({ project: p }) => {
+      const req = request("owner-only");
+      assert.throws(() => p.idea({ entry: "unregistered", actor: "owner", id: "unauthorized" }, req));
+      assert.equal(p.state().ideas?.length ?? 0, 0);
+      const key = submit(p, req);
+      assert.equal(submit(p, req), key);
+      assert.throws(() => submit(p, request("too-many")));
+      assert.equal(p.state().ideas?.length, 1);
+      assert.equal(p.state().attempts.filter((a) => a.task.startsWith("@idea:")).length, 0);
+      advise(p, key, none);
+      assert.equal(idea(p, key).status, "noted");
+      assert.throws(() => submit(p, request("too-many")));
+    },
+    { dynamicIntent: { enabled: true, maxIdeas: 1 } },
+  );
+});
+
+test("even an authorized automatic addition requires budget for existing commitments and new work", () => {
+  withProject(
+    ({ project: p }) => {
+      // Initial tasks reserve up to eight calls in total; the new task would need a ninth.
+      const key = submit(p, request("cannot-cover-addition"));
+      const proposed = advise(p, key, addition("extra"));
+      assert.equal(proposed.status, "awaiting-decision");
+      assert.equal(
+        p.state().tasks.some((t) => t.id === "extra"),
+        false,
+      );
+      assert.equal(p.state().budget.e.limit, 8);
+      assert.equal(p.state().budget.e.spent, 0);
+    },
+    { dynamicIntent: autoPolicy, pools: { m: 12, e: 8 } },
+  );
+});
