@@ -134,6 +134,10 @@ function agentEnvironment(entry: Entry, excludedEnv?: RegExp, managedProject = f
         AGENT_AUTOLOOP_MEMORY_URL: entry.job.memoryRead.url,
         AGENT_AUTOLOOP_MEMORY_TOKEN: entry.job.memoryRead.token,
         AGENT_AUTOLOOP_MEMORY_READER_RUN: String(entry.job.memoryRead.readerRun),
+        ...(entry.job.memoryRead.publish && {
+          AGENT_AUTOLOOP_MEMORY_PUBLISH_URL: entry.job.memoryRead.publish.url,
+          AGENT_AUTOLOOP_MEMORY_PUBLISH_TOKEN: entry.job.memoryRead.publish.token,
+        }),
       }),
   };
 }

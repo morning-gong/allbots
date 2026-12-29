@@ -47,6 +47,7 @@ agent-autoloop project memory-history <project>
 agent-autoloop project memory-enable <project> <owner-policy.json>
 agent-autoloop project memory-disable <project>
 agent-autoloop project memory-audit <project>
+agent-autoloop project checkpoint-list <project>
 agent-autoloop project model-refresh <project>
 agent-autoloop project model-route <project> <task>
 agent-autoloop project model-policy <project> <owner-policy.json>
@@ -277,6 +278,14 @@ export default async function projectCommand([action, id, extra, last]: string[]
     if (action === "model-route") {
       if (!extra || last !== undefined) throw new Error(help);
       return show(project.routing(extra));
+    }
+    if (action === "checkpoint-list") {
+      if (extra !== undefined || last !== undefined) throw new Error(help);
+      const start = state.inputs.filter((input) => input.kind === "start");
+      if (start.length !== 1 || start[0].actor !== localActor())
+        throw new Error("Only the original local project creator may inspect checkpoint history");
+      // Metadata only, including historical/revoked snapshots. Worker reads remain scoped and current-only.
+      return show(project.checkpointHistory());
     }
     if (action === "model-policy") {
       if (!extra || last !== undefined) throw new Error(help);
