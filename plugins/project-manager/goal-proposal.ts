@@ -10,6 +10,7 @@ import { createWorker } from "../../worker/worker.ts";
 import { extractPayload } from "./handoff.ts";
 import { questionnaire, readDraft, withIntakeLock } from "./intake.ts";
 import { validateMemorySharing, type MemorySharing } from "./memory-view.ts";
+import { validateDynamicIntentPolicy, type DynamicIntentPolicy } from "./dynamic-intent.ts";
 import { Project, type Config, type Route, type Task } from "./project.ts";
 import { inspectAttempt } from "./recovery.ts";
 import { capability, resolveRoutes } from "./run.ts";
@@ -20,6 +21,7 @@ export type GoalEnvelope = Omit<Config, "tasks" | "direct" | "directTriage"> & {
   maxTaskCalls: number;
   sourceReview?: true;
   memorySharing?: MemorySharing;
+  dynamicIntent?: DynamicIntentPolicy;
 };
 export type ApprovedPlanning = {
   route: Route;
@@ -30,7 +32,7 @@ export type ApprovedPlanning = {
   caps: Pick<GoalEnvelope, "maxTasks" | "maxTaskCalls" | "pools" | "tokenBudgets">;
 };
 export type GoalAuthorization = ApprovedPlanning;
-type GoalConfig = Config & { memorySharing?: MemorySharing };
+type GoalConfig = Config & { memorySharing?: MemorySharing; dynamicIntent?: DynamicIntentPolicy };
 type Candidate = { config: GoalConfig; approval: ApprovedPlanning };
 type Draft = {
   envelope: GoalEnvelope;
@@ -85,6 +87,7 @@ const envelopeFields = [
   "tokenBudgets",
   "sourceReview",
   "memorySharing",
+  "dynamicIntent",
 ];
 const routeFields = ["id", "app", "model", "use", "pool", "program", "command", "effort", "timeout"];
 const taskFields = ["id", "goal", "input", "dependencies", "outputs", "allowedRoutes", "maxCalls", "route", "reason"];
@@ -98,6 +101,18 @@ const capsOf = (e: GoalEnvelope) => ({
 function configOf(e: GoalEnvelope, tasks: Task[], pools = e.pools): GoalConfig {
   const { entry: _, maxTasks: __, maxTaskCalls: ___, ...base } = e;
   return { ...base, pools, tasks };
+}
+function validateOwnerDynamicIntent(e: GoalEnvelope) {
+  validateDynamicIntentPolicy(e.dynamicIntent, e);
+  const auto = e.dynamicIntent?.autoAdd;
+  if (!auto) return;
+  // The policy is an extra restriction on the owner's existing envelope, never another source of authority.
+  const pools = new Set(e.routes.filter((route) => auto.routes.includes(route.id)).map((route) => route.pool));
+  const calls = [...pools].reduce((sum, pool) => sum + e.pools[pool], 0);
+  requireThat(
+    auto.maxNewTasks <= e.maxTasks && auto.maxCallsPerTask <= e.maxTaskCalls && auto.maxTotalCalls <= calls,
+    "Automatic task expansion exceeds owner task or registered call-pool limits",
+  );
 }
 // Before the DAG exists, collect only the owner-named IDs that the final proposal must include.
 // The shared validator checks policy structure, grants and task IDs. No placeholder is executable.
@@ -120,6 +135,7 @@ function planningPrompt(e: GoalEnvelope) {
     "One read-only planning turn. Do not call tools, execute tasks, edit files, or make external actions.",
     "Return just one JSON object: {tasks:[{id,goal,input,dependencies,outputs,allowedRoutes,maxCalls,route,reason}],pools:{poolId:count}}.",
     "Each output is {name,contains?,excludes?,firstLine?,equals?} with machine-checkable requirements. Choose exclusively registered routes and obey workspace task IDs. Do not include new route definitions, program names, permissions, source validation commands or any other fields.",
+    "Dynamic-intent policy is owner-controlled; do not return or modify it.",
     "Pools include this call, all proposed task maxCalls and the final review if enabled. Owner confirmation is required before executing any task.",
     JSON.stringify({
       goal: e.goal,
@@ -188,6 +204,7 @@ function validateEnvelope(value: unknown): GoalEnvelope {
   requireThat(declared.length <= e.maxTasks, "Owner-named workspace and memory tasks exceed maxTasks");
   const ids = declared.length ? declared : ["proposal-placeholder"];
   validateMemorySharing({ tasks: ids.map((id) => ({ id })), memorySharing: e.memorySharing });
+  validateOwnerDynamicIntent(e);
   const candidateRoutes = e.routes
     .filter((r) => r.id !== e.reviewRoute && (!e.workspace || ["codex", "claude", "antigravity"].includes(r.use)))
     .map((r) => r.id);
@@ -267,6 +284,7 @@ function seal(e: GoalEnvelope, authorization: string, at: string, result: Result
   const config = configOf(e, proposed, pools as Record<string, number>);
   // The plan must contain every owner-approved reader and target task. Model output cannot extend the policy.
   validateMemorySharing({ tasks: config.tasks, memorySharing: e.memorySharing });
+  validateDynamicIntentPolicy(config.dynamicIntent, config);
   Project.validate(config);
   const needed: Record<string, number> = Object.fromEntries(Object.keys(e.pools).map((k) => [k, 0]));
   const manager = managerOf(e);
@@ -333,6 +351,7 @@ function view(d: Draft, root: string) {
     manager: d.envelope.manager,
     caps: capsOf(d.envelope),
     memorySharing: d.envelope.memorySharing,
+    dynamicIntent: d.envelope.dynamicIntent,
     callsAuthorized: 1,
     goal: d.envelope.goal,
     acceptance: d.envelope.acceptance,
@@ -477,6 +496,12 @@ export function goalProposal(root: string, revision?: string) {
   );
   requireThat(revision === undefined || revision === saved, "Goal proposal revision mismatch");
   validateMemorySharing({ tasks: config.tasks, memorySharing: config.memorySharing });
+  validateOwnerDynamicIntent(d.envelope);
+  requireThat(
+    JSON.stringify(config.dynamicIntent) === JSON.stringify(d.envelope.dynamicIntent),
+    "Stored dynamic-intent policy differs from the owner-authorized envelope",
+  );
+  validateDynamicIntentPolicy(config.dynamicIntent, config);
   Project.validate(config);
   return { revision: saved, config, entry: d.envelope.entry };
 }
