@@ -393,7 +393,10 @@ test("own suggestion reads are exact, scoped, read-only and require a fresh requ
     const firstRead = await post(url, token, { id: "own", kind: "suggestions" });
     assert.equal(firstRead.status, 200);
     assert.deepEqual(firstRead.value.data, [first]);
-    assert.deepEqual(observed, [{ task: "reader", run: 2, version: 1, route: "route-r" }]);
+    assert.deepEqual(observed, [
+      { task: "reader", run: 2, version: 1, route: "route-r" },
+      { task: "reader", run: 2, version: 1, route: "route-r" },
+    ]);
     assert.deepEqual((await post(url, token, { id: "own", kind: "suggestions" })).value, firstRead.value);
     assert.equal((await post(url, token, { id: "other-task", kind: "suggestions", targetTask: "writer" })).status, 400);
     assert.deepEqual((await post(url, other, { id: "own-other", kind: "suggestions" })).value.data, []);
@@ -483,6 +486,79 @@ test("suggestion reads fail closed if not configured or the active grant is revo
     assert.ok(!JSON.stringify(service.audit()).includes("Do not expose this"));
   } finally {
     release();
+    await service.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test("same-scope supersede and dismissal during an asynchronous suggestion read never return obsolete advice", async () => {
+  const f = fixture();
+  const note = {
+    id: "idea-old",
+    targetTask: "reader",
+    version: 1,
+    mode: "suggestion" as const,
+    submittedAt: "2026-12-29T17:00:00.000Z",
+    text: "Old private owner idea",
+  };
+  const replacement = { ...note, id: "idea-replacement", text: "Current private owner idea" };
+  let current = [note];
+  let gate: { entered: () => void; wait: Promise<void> } | undefined;
+  let reads = 0,
+    failOnRead = -1;
+  const service = createMemoryAccess(f.root, {
+    ...f.callbacks,
+    async readSuggestions() {
+      if (++reads === failOnRead) throw new Error("Private transient callback failure");
+      const snapshot = structuredClone(current),
+        pending = gate;
+      gate = undefined;
+      if (pending) {
+        pending.entered();
+        await pending.wait;
+      }
+      return snapshot;
+    },
+  });
+  try {
+    const url = await service.ready(),
+      token = service.grant(f.state.attempts[1])!.token;
+    for (const [id, next] of [
+      ["supersede", [replacement]],
+      ["dismiss", []],
+    ] as const) {
+      let release!: () => void, entered!: () => void;
+      const wait = new Promise<void>((r) => {
+        release = r;
+      });
+      const seen = new Promise<void>((r) => {
+        entered = r;
+      });
+      gate = { entered, wait };
+      const pending = post(url, token, { id, kind: "suggestions" });
+      await seen;
+      current = [...next];
+      release();
+      const stale = await pending;
+      assert.equal(stale.status, 409);
+      assert.equal(stale.value.error, "stale-read");
+      assert.equal(stale.value.data, undefined);
+      assert.equal((await post(url, token, { id, kind: "suggestions" })).status, 409);
+      const fresh = await post(url, token, { id: id + "-fresh", kind: "suggestions" });
+      assert.equal(fresh.status, 200);
+      assert.deepEqual(fresh.value.data, next);
+      const old = service.audit().filter((a) => a.idHash === hash(id));
+      assert.equal(old.length, 1);
+      assert.equal(old[0].resultSha256, null);
+      assert.equal(old[0].state, "stale-read");
+    }
+    failOnRead = reads + 2;
+    const callbackError = await post(url, token, { id: "second-read-error", kind: "suggestions" });
+    assert.equal(callbackError.status, 409);
+    assert.equal(callbackError.value.data, undefined);
+    assert.ok(!JSON.stringify(callbackError.value).includes("Private transient"));
+    assert.ok(!JSON.stringify(service.audit()).includes(note.text));
+  } finally {
     await service.close();
     await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }

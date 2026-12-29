@@ -828,12 +828,37 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       respond(res, 503, { ok: false, error: "closed" });
       return;
     }
-    const after = callbacks.state();
-    const still = authenticate(token, after);
+    let after = callbacks.state();
+    let still = authenticate(token, after);
     if (!still || still.hash !== scope.hash) {
       if (!original) record(scope, input, idHash, requestHash, failure(401, "unauthorized"));
       respond(res, 401, { ok: false, error: "unauthorized" });
       return;
+    }
+    // Same-version advice can be superseded or dismissed without revoking the reader's grant. Re-read its
+    // canonical scoped list before publication; only the same complete result is evidence for this request.
+    // This is a checked snapshot, not an atomic lock on an independently running owner process.
+    if (input.kind === "suggestions" && result.state === "ok" && "data" in result) {
+      const rechecked = await fetchData(input, after, still, original);
+      if (closing) {
+        respond(res, 503, { ok: false, error: "closed" });
+        return;
+      }
+      after = callbacks.state();
+      still = authenticate(token, after);
+      if (!still || still.hash !== scope.hash) {
+        if (!original) record(scope, input, idHash, requestHash, failure(401, "unauthorized"));
+        respond(res, 401, { ok: false, error: "unauthorized" });
+        return;
+      }
+      result =
+        rechecked.state === "ok" &&
+        "data" in rechecked &&
+        rechecked.responseSha256 === result.responseSha256 &&
+        rechecked.sha256 === result.sha256 &&
+        rechecked.bytes === result.bytes
+          ? rechecked
+          : failure(409, "stale-read");
     }
     if (result.state === "ok" && "data" in result) {
       if (namedRequest(input) && targetStamp(after, input) !== target) result = failure(409, "stale-read");
