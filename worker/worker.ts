@@ -116,7 +116,7 @@ function sessionRise(entry: Entry, { session, sessionUsage }: Reading) {
 const reported = (usage: Usage | undefined) => (usage && Object.keys(usage).length ? usage : undefined);
 
 /** What the agent's environment gets: never the hub's secrets, and nothing of a session the worker itself may be in. */
-function agentEnvironment(entry: Entry, excludedEnv?: RegExp) {
+function agentEnvironment(entry: Entry, excludedEnv?: RegExp, managedProject = false) {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
     if (/^(AGENT_AUTOLOOP_|CLAUDECODE$|CLAUDE_CODE_|CODEX_(?!HOME$))/.test(name)) continue;
@@ -129,6 +129,12 @@ function agentEnvironment(entry: Entry, excludedEnv?: RegExp) {
     AGENT_AUTOLOOP_HOME: HOME,
     AGENT_AUTOLOOP_RUN: String(entry.run),
     AGENT_AUTOLOOP_CONTEXT: path.join(entry.dir, "context.json"),
+    ...(managedProject &&
+      entry.job.memoryRead && {
+        AGENT_AUTOLOOP_MEMORY_URL: entry.job.memoryRead.url,
+        AGENT_AUTOLOOP_MEMORY_TOKEN: entry.job.memoryRead.token,
+        AGENT_AUTOLOOP_MEMORY_READER_RUN: String(entry.job.memoryRead.readerRun),
+      }),
   };
 }
 
@@ -300,7 +306,7 @@ export function createWorker({
       try {
         const child = spawn(supervisor, [command, marker(entry)], {
           cwd,
-          env: agentEnvironment(entry, managed?.excludedEnv),
+          env: agentEnvironment(entry, managed?.excludedEnv, !!managed),
           detached: true,
           windowsHide: true,
           stdio: ["ignore", output, errors],
@@ -337,7 +343,7 @@ export function createWorker({
     const login = [process.env.SHELL ?? "/bin/sh", "-lc", 'exec /bin/sh "$AGENT_AUTOLOOP_COMMAND"'];
     const child = spawn("/bin/sh", ["-c", script, marker(entry), out, err, exit, ...login], {
       cwd,
-      env: { ...agentEnvironment(entry, managed?.excludedEnv), AGENT_AUTOLOOP_COMMAND: command },
+      env: { ...agentEnvironment(entry, managed?.excludedEnv, !!managed), AGENT_AUTOLOOP_COMMAND: command },
       detached: true,
       stdio: "ignore",
     });

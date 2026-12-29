@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFil
 import { localActor } from "./local-actor.ts";
 import { join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
 import { privateDirectory } from "../../host/files.ts";
 import { HOME } from "../../host/home.ts";
 import { answerDraft, draftRevision, draftStatus, prepare, readDraft, startDraft, withIntakeLock } from "./intake.ts";
@@ -19,6 +20,8 @@ import {
 } from "./goal-proposal.ts";
 import { capability, resolveRoutes, scheduler } from "./run.ts";
 import { catalog } from "../workbuddy/agent.ts";
+import { listProjectMemoryRevisions, readProjectMemory, type MemorySharing } from "./memory-view.ts";
+import { readMemoryAudit } from "./memory-access.ts";
 
 const help = `agent-autoloop project capabilities <配置.json>
 agent-autoloop project workbuddy-models [官方 CLI 路径]
@@ -33,6 +36,11 @@ agent-autoloop project start <项目> <已确认配置.json> <发起入口>
 agent-autoloop project status <项目>
 agent-autoloop project progress <项目>
 agent-autoloop project timeline <项目>
+agent-autoloop project memory <project> [revision]
+agent-autoloop project memory-history <project>
+agent-autoloop project memory-enable <project> <owner-policy.json>
+agent-autoloop project memory-disable <project>
+agent-autoloop project memory-audit <project>
 agent-autoloop project gmail <login|check|open|sync|watch> [参数]
 agent-autoloop project run <项目> [--watch|--tick]
 agent-autoloop project grant <项目> <入口>
@@ -208,9 +216,38 @@ export default async function projectCommand([action, id, extra, last]: string[]
     throw new Error("草稿等待回答或确认。请先 prepare 并用 confirm 确认当前方案");
   }
   if (!existsSync(join(root, "project.db"))) throw new Error("项目尚未创建");
+  if (["memory", "memory-history", "memory-audit"].includes(action)) {
+    if (last !== undefined || (action !== "memory" && extra !== undefined)) throw new Error(help);
+    const db = new DatabaseSync(join(root, "project.db"), { readOnly: true });
+    try {
+      const stored = db.prepare("SELECT state FROM project WHERE id=1").get();
+      if (!stored || !JSON.parse(String(stored.state)).config?.memorySharing?.enabled)
+        throw new Error("Project memory sharing is not enabled by the owner");
+      if (action === "memory-history") return show(listProjectMemoryRevisions(db));
+      if (action === "memory-audit") return show(readMemoryAudit(root));
+      const snapshot = readProjectMemory(db, extra);
+      if (!snapshot) throw new Error("Requested project memory snapshot is not available");
+      return show(snapshot);
+    } finally {
+      db.close();
+    }
+  }
   const project = new Project(root);
   try {
     const state = project.state();
+    if (action === "memory-enable") {
+      if (!extra || last !== undefined) throw new Error(help);
+      project.enableMemory(
+        { entry: state.config.entries[0], actor: localActor(), id: randomUUID() },
+        json(extra) as MemorySharing,
+      );
+      return show(project.memory());
+    }
+    if (action === "memory-disable") {
+      if (extra !== undefined || last !== undefined) throw new Error(help);
+      project.disableMemory({ entry: state.config.entries[0], actor: localActor(), id: randomUUID() });
+      return show({ enabled: false });
+    }
     if (action === "code-validate")
       return await (await import("./source-review-command.ts")).codeValidationCommand(project, root, extra, last, show);
     if (action === "status")

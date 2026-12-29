@@ -34,7 +34,7 @@ agent-autoloop project memory-enable demo memory-policy.json
 {"enabled":true,"readers":{"synthesize":{"tasks":["research-a","research-b"]}}}
 ```
 
-This is an owner action. Do not pass it through agent output, a task prompt, project input or a delegated ingress token. A policy is not a capability for any task not named in the project.
+This is an owner action. Do not pass it through agent output, a task prompt, project input or a delegated ingress token. A policy is not a capability for any task not named in the project. `agent-autoloop project memory-disable demo` revokes every active grant immediately without waiting for a worker to exit. Historical local records are retained; no new snapshot or worker read is allowed until a new explicit owner opt-in.
 
 ## Local owner inspection
 
@@ -57,6 +57,8 @@ A dispatched task with appropriate sharing access receives an attempt-scoped loc
 
 These are per-attempt credentials. Never print or copy them into artifacts, prompts, logs, other sessions or approval messages. Their presence does not grant a model broader tools, host access or edit permission. Access is validated against the currently authorized attempt and policy.
 
+Run `agent-autoloop project run demo --watch` for active reads. The local endpoint is ephemeral; `--tick` or scheduler shutdown/restart closes the endpoint, so an old worker's URL may fail closed even while its process is alive. New dispatches receive the new endpoint. This does not promise transparent live reattachment in every provider.
+
 Send a JSON POST to the provided endpoint using the attempt's bearer token. Request IDs must identify a read unambiguously. For example, read a snapshot:
 
 ```json
@@ -68,6 +70,14 @@ Or ask for an exact retained snapshot with its revision:
 ```json
 {"id":"inspect-2","kind":"snapshot","revision":"<retained-revision>"}
 ```
+
+List current verified logical evidence descriptors for an explicitly granted target (not the filesystem):
+
+```json
+{"id":"index-1","kind":"index","targetTask":"research-a","version":1}
+```
+
+This returns only current evidence names, producing run, current and producer versions, byte length and exact digest. Source descriptors appear only if the reader has `source: true` and the underlying source is verifiable. Use the exact returned names and digest for the subsequent read; it is not necessary to guess paths.
 
 A reader with an explicit target grant may ask for a named accepted artifact at an exact run and version:
 
@@ -83,7 +93,7 @@ A reader with an explicit target grant may ask for a named accepted artifact at 
 }
 ```
 
-For authorized source evidence, use `kind: "source"`, the exact target task/run/version, and its registered evidence name (the complete logical relative key from the evidence index). It may contain forward slashes, but never an absolute path, drive letter, backslash, or parent-directory traversal. A `source: true` grant is necessary; the target must have current accepted, fully bound Git source evidence. The service does not accept arbitrary repository paths, disk paths, symlinks, raw worker logs, or a request that points at an invalidated source version. Omitting `expectedSha256` does not relax task/run/version and evidence checks; supplying it verifies the intended identity. If evidence becomes stale, stop and inspect the current state rather than guessing or claiming acceptance.
+For authorized source evidence, use `kind: "source"`, the exact target task/run/version, and its registered evidence name (the complete logical relative key from the evidence index). It may contain forward slashes, but never an absolute path, drive letter, backslash, or parent-directory traversal. A `source: true` grant is necessary; the target must have current accepted, fully bound Git source evidence. The snapshot's `sourceSnapshotSha256` is the complete accepted Git source identity, not the digest of an individual API response; use a digest from the exact entry descriptor when setting `expectedSha256`. The service does not accept arbitrary repository paths, disk paths, symlinks, raw worker logs, or a request that points at an invalidated source version. Omitting `expectedSha256` does not relax task/run/version and evidence checks; supplying it verifies the intended identity. If evidence becomes stale, stop and inspect the current state rather than guessing or claiming acceptance.
 
 Example of a local client (without printing a credential):
 

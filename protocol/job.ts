@@ -5,6 +5,8 @@ export type Job = {
   attempt: number;
   /** Managed worker handoff, not a rule or an external event field. */
   worktree?: { base: string; referenceDir: string };
+  /** Managed project-worker capability only; never put its bearer in the model prompt. */
+  memoryRead?: { url: string; token: string; readerRun: number };
   rule: Pick<Rule, "name" | "cwd" | "skill" | "prompt" | "title" | "emits" | "isolation">;
   agent: {
     id: string;

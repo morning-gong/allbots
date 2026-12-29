@@ -27,6 +27,14 @@ import {
   type CodeValidationPreparation,
 } from "./source-review.ts";
 import { captureSourceEvidence, verifySourceEvidence } from "./source-evidence.ts";
+import { evidenceIndex } from "./memory-evidence.ts";
+import {
+  validateMemorySharing,
+  storeProjectMemory,
+  readProjectMemory,
+  listProjectMemoryRevisions,
+  type MemorySharing,
+} from "./memory-view.ts";
 
 export type Route = {
   id: string;
@@ -70,6 +78,8 @@ export type Config = {
   workspace?: ProjectWorkspace;
   /** Owner opt-in: independent review must cover real source differences and an owner-run validation record. */
   sourceReview?: true;
+  /** Owner opt-in to a bounded shared projection and task-scoped evidence reads. */
+  memorySharing?: MemorySharing;
   tokenBudgets?: Record<string, { limit: number; reserve: number }>;
 };
 export type ApprovedPlanning = {
@@ -324,6 +334,7 @@ function checkConfig(c: Config) {
     );
   }
   checkDependencies(c.tasks);
+  validateMemorySharing(c);
   validateWorkspace(c);
   requireThat(
     c.sourceReview === undefined ||
@@ -779,7 +790,15 @@ export class Project {
       }
     }
     sourceInput(s, source, "start", { version: 1, ...(planning && { data: { planningRevision: planning.revision } }) });
-    this.db.prepare("INSERT INTO project VALUES (1, ?)").run(JSON.stringify(s));
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("INSERT INTO project VALUES (1, ?)").run(JSON.stringify(s));
+      if (s.config.memorySharing) storeProjectMemory(this.db, s, (id) => evidenceIndex(s, id));
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   static validate(config: Config) {
     checkConfig(config);
@@ -799,7 +818,10 @@ export class Project {
       const state: State = hydrate(JSON.parse(before));
       const result = step(state);
       const after = JSON.stringify(state);
-      if (before !== after) this.db.prepare("UPDATE project SET state=? WHERE id=1").run(after);
+      if (before !== after) {
+        this.db.prepare("UPDATE project SET state=? WHERE id=1").run(after);
+        if (state.config.memorySharing) storeProjectMemory(this.db, state, (id) => evidenceIndex(state, id));
+      }
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
@@ -839,6 +861,34 @@ export class Project {
         },
       }),
     };
+  }
+  memory(revision?: string) {
+    requireThat(this.read().config.memorySharing?.enabled, "Project memory sharing is not enabled by the owner");
+    const snapshot = readProjectMemory(this.db, revision);
+    requireThat(snapshot, "Requested project memory snapshot is not available");
+    return snapshot;
+  }
+  memoryHistory() {
+    requireThat(this.read().config.memorySharing?.enabled, "Project memory sharing is not enabled by the owner");
+    return listProjectMemoryRevisions(this.db);
+  }
+  enableMemory(source: Source, policy: MemorySharing) {
+    this.change((s) => {
+      requireThat(
+        !s.attempts.some((a) => a.status !== "done"),
+        "Wait for all active or unconfirmed attempts before changing shared-memory permissions",
+      );
+      validateMemorySharing({ ...s.config, tasks: s.tasks, memorySharing: policy });
+      requireThat(policy?.enabled === true, "Explicit owner opt-in required");
+      if (!sourceInput(s, source, "memory-sharing", { data: policy })) return;
+      s.config.memorySharing = policy;
+    });
+  }
+  disableMemory(source: Source) {
+    this.change((s) => {
+      if (!sourceInput(s, source, "memory-disabled")) return;
+      delete s.config.memorySharing;
+    });
   }
   prepareCodeValidation(checkout: string, expectedHead: string, argv: string[]): CodeValidationPreparation {
     const s = this.read();
