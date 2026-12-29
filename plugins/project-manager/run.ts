@@ -124,7 +124,9 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
               inputs: config.inputs,
               acceptance: config.acceptance,
               tasks: config.tasks,
-              routes: config.routes.map(({ id, app, model, pool }) => ({ id, app, model: model ?? "默认模型", pool })),
+              routes: config.routes
+                .filter((r) => r.id !== config.reviewRoute)
+                .map(({ id, app, model, pool }) => ({ id, app, model: model ?? "默认模型", pool })),
               pools: config.pools,
               finalReview: config.finalReview,
               humanAcceptance: config.humanAcceptance,
@@ -133,6 +135,11 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
           ]
         : task === "@review"
           ? [
+              ...(config.reviewRoute
+                ? [
+                    'You are the independent final reviewer, not a producer. Read each current artifact. A passing JSON reply must also contain evidence:[{"file":"exact output name","quote":"one verbatim excerpt showing the check"}] for EVERY file. Each quote must be 16–240 characters (quote the entire file if shorter); if you cannot verify it, set pass:false. Do not infer missing results.',
+                  ]
+                : []),
               '作为项目经理逐项检查最终交付和验收要求。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
               JSON.stringify({
                 goal: attempt.goal,

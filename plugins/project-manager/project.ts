@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Result } from "../../protocol/validate.ts";
+import { checkedReviewEvidence, type ReviewEvidence } from "./review-evidence.ts";
 
 export type Route = {
   id: string;
@@ -36,6 +37,8 @@ export type Config = {
   joint?: { file: string; contains: string }[];
   humanAcceptance?: boolean;
   finalReview?: boolean;
+  /** Optional dedicated reviewer route. Never assigned a planning or executor turn. */
+  reviewRoute?: string;
   cashBudget?: 0;
   maxConcurrent?: number;
   direct?: boolean;
@@ -87,6 +90,7 @@ export type Attempt = {
   goal: string;
   input: string;
   report?: string;
+  reviewEvidence?: ReviewEvidence[];
   launch?: "unconfirmed" | "started" | "not-started";
 };
 type State = {
@@ -205,6 +209,11 @@ function checkConfig(c: Config) {
     "指定的经理路线未登记",
   );
   requireThat(
+    c.reviewRoute === undefined ||
+      (c.finalReview === true && c.reviewRoute !== c.manager && c.routes.some((r) => r.id === c.reviewRoute)),
+    "Independent reviewer must be a registered non-manager route with finalReview enabled",
+  );
+  requireThat(
     Array.isArray(c.tasks) &&
       c.tasks.length &&
       c.tasks.every(
@@ -236,13 +245,16 @@ function checkConfig(c: Config) {
         )),
     "Invalid token budget",
   );
-  requireThat(!c.direct || (c.routes.length === 1 && c.tasks.length === 1), "直接执行仅支持一个任务、一个模型");
+  requireThat(
+    !c.direct || (c.routes.filter((r) => r.id !== c.reviewRoute).length === 1 && c.tasks.length === 1),
+    "直接执行仅支持一个任务、一条执行路线",
+  );
   for (const task of c.tasks) {
     requireThat(
       task.allowedRoutes === undefined ||
         (Array.isArray(task.allowedRoutes) &&
           task.allowedRoutes.length &&
-          task.allowedRoutes.every((id) => c.routes.some((r) => r.id === id))),
+          task.allowedRoutes.every((id) => id !== c.reviewRoute && c.routes.some((r) => r.id === id))),
       "任务指定的允许路线无效",
     );
   }
@@ -331,6 +343,11 @@ function route(s: State, id: string) {
   const found = s.config.routes.find((r) => r.id === id);
   requireThat(found, `路线未登记：${id}`);
   return found;
+}
+
+function roleRoute(s: State, id: string) {
+  if (id === FINAL) return s.config.reviewRoute ?? s.config.manager;
+  return s.tasks.find((t) => t.id === id)?.route ?? s.config.manager;
 }
 
 function affected(s: State, root: Work) {
@@ -519,6 +536,7 @@ export class Project {
       if (!sourceInput(s, source, "add-task", { data: { task, routeId } })) return;
       requireThat(!s.config.direct && s.status !== "planning", "Cannot add tasks before planning or in direct mode");
       const selected = route(s, routeId);
+      requireThat(selected.id !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
       requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
       checkConfig({ ...s.config, tasks: [...s.tasks, task] });
       s.config.tasks.push(task);
@@ -602,7 +620,7 @@ export class Project {
       requireThat(!approval.decision, "此审批已结束");
       approval.decision = decision;
       if (decision === "increase") {
-        const selected = route(s, s.tasks.find((t) => t.id === approval.task)?.route ?? s.config.manager);
+        const selected = route(s, roleRoute(s, approval.task));
         const { pool, deficit, dimension } = approval.evidence as {
           pool: string;
           deficit: number;
@@ -669,6 +687,7 @@ export class Project {
           "重试需有上次失败原因、可用路线和本次改变",
         );
         route(s, value.route);
+        requireThat(value.route !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
         requireThat(!task.allowedRoutes || task.allowedRoutes.includes(value.route), "这条路线不在任务单允许范围内");
         requireThat(
           !s.attempts.some(
@@ -696,7 +715,7 @@ export class Project {
     const pool = tally(s)[r.pool];
     const final =
       s.config.finalReview &&
-      route(s, s.config.manager).pool === r.pool &&
+      route(s, roleRoute(s, FINAL)).pool === r.pool &&
       id !== FINAL &&
       !s.attempts.some((a) => a.task === FINAL && a.version === this.finalVersion(s))
         ? 1
@@ -764,6 +783,7 @@ export class Project {
   changeManager(source: Source, id: string, change: string) {
     this.change((s) => {
       route(s, id);
+      requireThat(id !== s.config.reviewRoute, "A reviewer-only route cannot be the project manager");
       requireThat(words(change) && !s.config.direct && s.status !== "accepted", "更换经理需要理由和未完成的经理项目");
       if (!sourceInput(s, source, "manager", { data: { id, change } })) return;
       requireThat(
@@ -789,7 +809,7 @@ export class Project {
   claim() {
     return this.change((s) => {
       for (const approval of s.approvals.filter((a) => a.kind === "budget" && !a.decision)) {
-        const selected = route(s, s.tasks.find((t) => t.id === approval.task)?.route ?? s.config.manager);
+        const selected = route(s, roleRoute(s, approval.task));
         const shortage = this.shortage(s, selected, approval.task);
         const dimension = (approval.evidence as { dimension?: "tokens" }).dimension;
         if ((dimension === "tokens" ? shortage.tokenDeficit : shortage.deficit) <= 0) approval.decision = "superseded";
@@ -913,7 +933,7 @@ export class Project {
         s.attempts.push(attempt);
         return attempt;
       }
-      const selected = route(s, task?.route ?? s.config.manager);
+      const selected = route(s, roleRoute(s, id));
       if (!task && !this.reserve(s, selected, id)) return;
       const version = task?.version ?? (id === FINAL ? this.finalVersion(s) : 1);
       const deps = s.tasks.filter((t) =>
@@ -1072,6 +1092,7 @@ export class Project {
               object(t) &&
               words(t.id) &&
               words(t.route) &&
+              t.route !== s.config.reviewRoute &&
               words(t.reason) &&
               s.tasks.some(
                 (w) =>
@@ -1091,7 +1112,18 @@ export class Project {
         s.status = "working";
       } else if (a.task === FINAL) {
         if (a.version !== this.finalVersion(s)) return;
-        s.review = result.outcome === "done" && body.pass === true && words(body.report);
+        const strict = s.config.reviewRoute !== undefined;
+        const accepted = Object.assign({}, ...s.tasks.map((t) => t.accepted ?? {})) as Record<string, string>;
+        const proof = strict ? checkedReviewEvidence(accepted, body.evidence) : undefined;
+        s.review =
+          result.outcome === "done" &&
+          body.pass === true &&
+          words(body.report) &&
+          (!strict || (a.route.id === s.config.reviewRoute && proof !== undefined));
+        if (s.review && proof) a.reviewEvidence = proof;
+        if (!s.review && strict && body.pass === true && !proof) {
+          return this.failure(s, a.task, "Independent review lacks matching evidence for every current artifact");
+        }
         if (!s.review) this.failure(s, a.task, a.report ?? result.error ?? "经理复核没有给出通过证据");
       } else {
         const task = s.tasks.find((item) => item.id === a.task)!;
