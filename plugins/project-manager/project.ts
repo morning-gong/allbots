@@ -407,6 +407,7 @@ function ideaCounters(s: State) {
   const used = (s.ideas ?? []).flatMap((i) => (i.automatic ? [i.automatic] : []));
   return { autoTasks: used.length, autoCalls: used.reduce((sum, i) => sum + i.calls, 0) };
 }
+const controlActive = (s: State) => s.attempts.some((a) => a.task.startsWith("@") && a.status !== "done");
 function refreshIdeas(s: State) {
   let changed = false;
   for (const i of s.ideas ?? []) {
@@ -1523,14 +1524,7 @@ export class Project {
       requireThat(id !== s.config.reviewRoute, "A reviewer-only route cannot be the project manager");
       requireThat(words(change) && !s.config.direct && s.status !== "accepted", "更换经理需要理由和未完成的经理项目");
       if (!sourceInput(s, source, "manager", { data: { id, change } })) return;
-      requireThat(
-        !s.attempts.some(
-          (a) =>
-            ([PLAN, FINAL, TRIAGE].includes(a.task) || a.task.startsWith("@triage:") || a.task.startsWith("@idea:")) &&
-            a.status !== "done",
-        ),
-        "经理尝试还未确认，先核实原会话",
-      );
+      requireThat(!controlActive(s), "经理尝试还未确认，先核实原会话");
       const prior = s.attempts.findLast((a) => [PLAN, FINAL].includes(a.task));
       requireThat(
         id !== s.config.manager || (s.status === "blocked" && prior?.retry?.change !== change),
@@ -1548,7 +1542,7 @@ export class Project {
     return s.tasks.reduce((n, t) => n + t.version, 0);
   }
   private claimIdea(s: State): Attempt | undefined {
-    if (s.status === "planning" || s.attempts.some((a) => a.task.startsWith("@") && a.status !== "done")) return;
+    if (s.status === "planning" || controlActive(s)) return;
     let stale = false;
     for (const item of s.ideas ?? []) {
       if (item.status !== "queued" || hold(s, item.key)) continue;
@@ -1646,6 +1640,7 @@ export class Project {
       let task: Work | undefined;
       const triage =
         s.status === "working" &&
+        !controlActive(s) &&
         s.config.directTriage &&
         s.tasks.find(
           (t) =>
@@ -1690,7 +1685,11 @@ export class Project {
       }
       if (s.status === "planning") {
         id = PLAN;
-        if (s.attempts.some((a) => a.task === PLAN && (a.status !== "done" || !s.managerRetry)) || hold(s, PLAN))
+        if (
+          controlActive(s) ||
+          s.attempts.some((a) => a.task === PLAN && (a.status !== "done" || !s.managerRetry)) ||
+          hold(s, PLAN)
+        )
           id = undefined;
       } else if (s.status === "working") {
         task = [...s.tasks]
@@ -1714,6 +1713,7 @@ export class Project {
         if (!task) {
           if (
             !s.config.finalReview ||
+            controlActive(s) ||
             (s.config.sourceReview && !s.codeValidation) ||
             !s.tasks.every((t) => t.accepted && !hold(s, t.id)) ||
             s.attempts.some(
@@ -1727,18 +1727,7 @@ export class Project {
         } else id = task.id;
       }
       if (!id) {
-        if (
-          s.attempts.some(
-            (a) =>
-              (a.task === PLAN ||
-                a.task === FINAL ||
-                a.task === TRIAGE ||
-                a.task.startsWith("@ask:") ||
-                a.task.startsWith("@idea:")) &&
-              a.status !== "done",
-          )
-        )
-          return;
+        if (controlActive(s)) return;
         const pending = s.incidents.filter((item) => {
           if (item.status !== "open") return false;
           const task = s.tasks.find((t) => t.id === item.task);
