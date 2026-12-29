@@ -19,6 +19,7 @@ type Binding = {
   seen: string[];
   outbox: Outbox[];
   progress?: string;
+  progressSequence?: number;
 };
 const file = (root: string) => join(root, "gmail-channel.json");
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -163,7 +164,7 @@ async function sendOne(gmail: Gmail, root: string, state: Binding) {
   }
 }
 
-function fingerprintOf(summary: ReturnType<typeof summarize>) {
+export function fingerprintOf(summary: ReturnType<typeof summarize>) {
   return digest(
     JSON.stringify([
       summary.status,
@@ -172,7 +173,8 @@ function fingerprintOf(summary: ReturnType<typeof summarize>) {
         w.version,
         ["passed", "failed", "timeout", "unconfirmed", "cancelled"].includes(w.reason) ? w.reason : "waiting",
       ]),
-      summary.approvals.map((a) => a.id),
+      summary.approvals.map((a) => [a.id, a.recommendation, a.options.map((o) => [o.id, o.calls, o.tokens])]),
+      summary.nextActions.map((a) => a.kind),
     ]),
   );
 }
@@ -248,8 +250,10 @@ export async function syncGmail(root: string, id: string, project: Project, gmai
         );
       const summary = summarize(view, root);
       const fingerprint = fingerprintOf(summary);
-      if (state.progress && state.progress !== fingerprint)
-        enqueue(state, "progress/" + fingerprint, progressText(summary));
+      if (state.progress && state.progress !== fingerprint) {
+        state.progressSequence = (state.progressSequence ?? 0) + 1;
+        enqueue(state, `progress/${state.progressSequence}/${fingerprint}`, progressText(summary));
+      }
       state.progress = fingerprint;
     }
     save(root, state);

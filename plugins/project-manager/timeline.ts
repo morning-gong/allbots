@@ -1,8 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import type { Project } from "./project.ts";
+import { nextProjectActions } from "./attention.ts";
 
-type Snapshot = Pick<ReturnType<Project["state"]>, "status" | "attempts" | "approvals">;
+type Snapshot = Pick<ReturnType<Project["state"]>, "status" | "attempts" | "approvals"> &
+  Partial<Pick<ReturnType<Project["state"]>, "config" | "tasks" | "codeValidation">>;
 
 // The @ask key includes an entry/source identifier, which may be a private message identifier.
 // The run and approval IDs remain unambiguous handles for the local operator.
@@ -13,6 +15,7 @@ export function projectTimeline(state: Snapshot) {
   return {
     view: "persisted-attempts",
     status: state.status,
+    nextActions: nextProjectActions(state),
     attempts: [...state.attempts]
       .sort((a, b) => a.run - b.run)
       .map((a) => ({
@@ -39,7 +42,11 @@ export function projectTimeline(state: Snapshot) {
         id: a.id,
         task: taskName(a.task),
         kind: a.kind,
-        options: a.options.map((o) => ({ id: o.id, calls: o.calls })),
+        options: a.options.map((o) => ({
+          id: o.id,
+          calls: o.calls,
+          ...(o.tokens !== undefined && { tokens: o.tokens }),
+        })),
         recommendation: a.recommendation,
       })),
   };

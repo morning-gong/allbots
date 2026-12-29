@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Project } from "./project.ts";
 import { worktreeHandoffs } from "./project-workspace.ts";
+import { nextProjectActions } from "./attention.ts";
 
 type State = ReturnType<Project["state"]>;
 export function summarize(state: State, root: string) {
@@ -90,6 +91,7 @@ export function summarize(state: State, root: string) {
     waits,
     approvals,
     budget: state.budget,
+    nextActions: nextProjectActions(state),
     ...(state.codeReviewGate && { codeReviewGate: state.codeReviewGate }),
     dispatch: state.dispatch,
     incidents: state.incidents?.filter((item) => item.status !== "resolved") ?? [],
@@ -144,12 +146,34 @@ function taskDisplayName(task: string) {
 function approvalDetail(a: ReturnType<typeof summarize>["approvals"][number]) {
   const name = taskDisplayName(a.task);
   if (a.kind === "budget") {
-    const ev = (a.evidence ?? {}) as { pool?: string; used?: number; limit?: number; deficit?: number };
-    const title = `${name}需要额外调用额度`;
-    const note =
-      ev.pool && typeof ev.used === "number" && typeof ev.limit === "number"
-        ? `当前 ${ev.pool} 订阅池已用 ${ev.used}/${ev.limit} 次，继续执行还需增加 ${ev.deficit ?? 1} 次调用。`
-        : "当前订阅池调用额度已达上限，请决定是否加额继续或先暂停。";
+    const ev = (a.evidence ?? {}) as {
+      pool?: string;
+      used?: number;
+      spent?: number;
+      limit?: number;
+      deficit?: number;
+      reserved?: number;
+      dimension?: "tokens" | "calls";
+      hardCeiling?: boolean;
+      authorizedCeiling?: number;
+      unknownAttempts?: number;
+      unconfirmedAttempts?: number;
+    };
+    const unit = ev.dimension === "tokens" ? "Token" : "次调用";
+    const title = `${name}${ev.hardCeiling ? "已达原授权硬上限" : "预算不足"}（${unit}）`;
+    const used = ev.used ?? ev.spent;
+    const amount =
+      ev.pool && typeof used === "number" && typeof ev.limit === "number"
+        ? `${ev.pool} 已计入 ${used}/${ev.limit} ${unit}，在途预留 ${ev.reserved ?? 0} ${unit}，还缺 ${ev.deficit ?? 1} ${unit}。`
+        : `当前${unit}预算不足。`;
+    const uncertainty =
+      (ev.unknownAttempts ?? 0) > 0 || (ev.unconfirmedAttempts ?? 0) > 0
+        ? ` 有未完整报告用量/执行状态的记录；保守估算和未决预留仍保留，不能按零释放。`
+        : "";
+    const authority = ev.hardCeiling
+      ? ` 原授权上限 ${ev.authorizedCeiling ?? "已达到"} ${unit}；不能通过本审批增加。需要新的明确授权，当前可暂停。`
+      : " 可在此项目的现有授权范围内增加，或暂停。";
+    const note = amount + uncertainty + authority;
     return { title, note };
   }
   if (a.kind === "acceptance") {
@@ -179,14 +203,18 @@ export function progressText(view: ReturnType<typeof summarize>) {
   const summaryParts = [
     workTasks.length ? `交付任务已完成 ${passedCount}/${workTasks.length} 项` : "项目已建立",
     `当前状态为「${statusLabel}」`,
-    view.approvals.length
-      ? `有 ${view.approvals.length} 项需要你审核拍板`
-      : activeCount
-        ? `另有 ${activeCount} 项正在推进，暂无需你操作`
-        : "暂无需你操作",
+    view.nextActions.length
+      ? view.nextActions.map((a) => a.title).join("；") +
+        (view.approvals.length ? `，另有 ${view.approvals.length} 项待审核` : "")
+      : view.approvals.length
+        ? `有 ${view.approvals.length} 项需要你审核拍板`
+        : activeCount
+          ? `另有 ${activeCount} 项正在推进，暂无需你操作`
+          : "暂无需你操作",
   ];
 
   const lines: string[] = [`【进度概括】${summaryParts.join("，")}。（项目经理：${view.manager}）`];
+  for (const action of view.nextActions) lines.push("", `【${action.title}】`, action.detail, action.command);
 
   if (view.approvals.length >= 3) {
     lines.push(
@@ -210,7 +238,13 @@ export function progressText(view: ReturnType<typeof summarize>) {
       lines.push("", `审核 #${a.id}：${title}`, `情况说明：${note}`);
       for (const o of a.options) {
         const mark = o.id === a.recommendation ? "（推荐）" : "";
-        lines.push(`- ${o.quality}（消耗 ${o.calls} 次调用）${mark}`, `  可复制口令：审批 ${a.id} ${o.id}`);
+        const amount =
+          o.tokens !== undefined
+            ? `预算增加 ${o.tokens} Token`
+            : a.kind === "budget" && o.id === "increase"
+              ? `预算增加 ${o.calls} 次调用`
+              : `预计消耗 ${o.calls} 次调用`;
+        lines.push(`- ${o.quality}（${amount}）${mark}`, `  可复制口令：审批 ${a.id} ${o.id}`);
       }
       lines.push(`建议直接回复：审批 ${a.id} ${a.recommendation}`);
     }

@@ -1,7 +1,9 @@
 import { mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { Result } from "../../protocol/validate.ts";
+import { chargedTokens, mergeUsage, usageMeasured, usageReported, type Result } from "../../protocol/validate.ts";
+import { normalizeReceipt } from "./receipt.ts";
 import { checkedReviewEvidence, type ReviewEvidence } from "./review-evidence.ts";
 import {
   classifyFailure,
@@ -87,7 +89,7 @@ type Approval = {
   task: string;
   question: string;
   evidence: unknown;
-  options: { id: string; quality: string; calls: number }[];
+  options: { id: string; quality: string; calls: number; tokens?: number }[];
   recommendation: string;
   decision?: string;
 };
@@ -348,20 +350,16 @@ function tally(s: State) {
       const counted = attempts.filter((a) => a.status === "done" && a.launch !== "not-started");
       const reserved = attempts.filter((a) => a.status !== "done").length;
       const tokenBudget = s.config.tokenBudgets?.[id];
-      const tokenSpent = counted.reduce(
-        (sum, a) =>
-          sum +
-          (a.result?.usage?.input !== undefined && a.result.usage.output !== undefined
-            ? a.result.usage.input + a.result.usage.output
-            : Math.max(tokenBudget?.reserve ?? 0, (a.result?.usage?.input ?? 0) + (a.result?.usage?.output ?? 0))),
-        0,
-      );
+      const tokenSpent = counted.reduce((sum, a) => sum + chargedTokens(a.result?.usage, tokenBudget?.reserve ?? 0), 0);
       const actual = (field: "input" | "output" | "cached" | "cost") => {
         if (!counted.length) return null;
-        const known = counted.flatMap((a) => a.result?.usage?.[field] ?? []);
+        const known = counted.flatMap((a) => usageReported(a.result?.usage, field) ?? []);
+        const measured = counted.filter((a) => usageMeasured(a.result?.usage, field)).length;
+        const partial = known.length - measured;
         return {
           reported: known.length ? known.reduce((x, y) => x + y, 0) : null,
-          unknownAttempts: counted.length - known.length,
+          unknownAttempts: counted.length - measured,
+          ...(partial > 0 && { partialAttempts: partial }),
         };
       };
       return [
@@ -372,7 +370,19 @@ function tally(s: State) {
           spent: counted.length,
           subscription: null,
           ...(tokenBudget && {
-            tokenBudget: { ...tokenBudget, spent: tokenSpent, reserved: reserved * tokenBudget.reserve },
+            tokenBudget: {
+              ...tokenBudget,
+              spent: tokenSpent,
+              reserved: attempts
+                .filter((a) => a.status !== "done")
+                .reduce(
+                  (sum, a) => sum + Math.max(tokenBudget.reserve, chargedTokens(a.result?.usage, tokenBudget.reserve)),
+                  0,
+                ),
+              estimatedAttempts: counted.filter(
+                (a) => !usageMeasured(a.result?.usage, "input") || !usageMeasured(a.result?.usage, "output"),
+              ).length,
+            },
           }),
           inputTokens: actual("input"),
           outputTokens: actual("output"),
@@ -1080,34 +1090,61 @@ export class Project {
       : 0;
     return { pool, deficit, final, tokenDeficit };
   }
-  private reserve(s: State, r: Route, id: string) {
+  private budgetApproval(s: State, r: Route, id: string): Omit<Approval, "id" | "decision"> | undefined {
     const { pool, deficit, final, tokenDeficit } = this.shortage(s, r, id);
-    if (tokenDeficit > 0) {
-      approve(s, {
-        kind: "budget",
-        task: id,
-        question: "Token budget exhausted. Increase the token limit?",
-        evidence: { pool: r.pool, deficit: tokenDeficit, dimension: "tokens", ...pool.tokenBudget },
-        options: [
-          { id: "increase", quality: "Increase token limit", calls: 0 },
-          { id: "pause", quality: "Pause", calls: 0 },
-        ],
-        recommendation: "increase",
-      });
-      return false;
-    }
-    if (deficit <= 0) return true;
-    approve(s, {
+    const calls = Math.max(0, deficit),
+      tokens = Math.max(0, tokenDeficit);
+    if (!calls && !tokens) return;
+    const callCap = s.planningCaps?.pools[r.pool];
+    const tokenCap = s.planningCaps?.tokenBudgets?.[r.pool]?.limit;
+    const callHard = !!calls && callCap !== undefined && pool.limit + calls > callCap;
+    const tokenHard = !!tokens && tokenCap !== undefined && pool.tokenBudget!.limit + tokens > tokenCap;
+    // If either dimension cannot be raised, do not offer a meaningless increase in the other.
+    const dimension = callHard ? "calls" : tokenHard || tokens ? "tokens" : "calls";
+    const missing = dimension === "tokens" ? tokens : calls;
+    const hard = callHard || tokenHard;
+    const unit = dimension === "tokens" ? "Token" : "次调用";
+    const evidence = {
+      pool: r.pool,
+      dimension,
+      deficit: missing,
+      hardCeiling: hard,
+      authorizedCeiling: dimension === "tokens" ? tokenCap : callCap,
+      used: dimension === "tokens" ? pool.tokenBudget!.spent : pool.spent,
+      reserved: dimension === "tokens" ? pool.tokenBudget!.reserved : pool.reserved,
+      limit: dimension === "tokens" ? pool.tokenBudget!.limit : pool.limit,
+      final,
+      reserve: dimension === "tokens" ? pool.tokenBudget!.reserve : 1,
+      unknownAttempts: dimension === "tokens" ? (pool.tokenBudget?.estimatedAttempts ?? 0) : 0,
+      unconfirmedAttempts: s.attempts.filter((a) => a.route.pool === r.pool && a.status === "unknown").length,
+    };
+    return {
       kind: "budget",
       task: id,
-      question: `是否为 ${id} 的预算池增加 ${deficit} 次调用？`,
-      evidence: { pool: r.pool, deficit, used: pool.spent, reserved: pool.reserved, final, limit: pool.limit },
+      question: hard
+        ? `${id} 超出负责人原授权硬上限，需新授权；当前只能暂停。`
+        : `${id} 尚缺 ${missing} ${unit}，是否在授权范围内增加？`,
+      evidence,
       options: [
-        { id: "increase", quality: "继续完成当前验收范围", calls: deficit },
-        { id: "pause", quality: "暂停此项并保留现有产物", calls: 0 },
+        ...(!hard
+          ? [
+              {
+                id: "increase",
+                quality: `在授权范围内增加 ${missing} ${unit}`,
+                calls: dimension === "calls" ? missing : 0,
+                ...(dimension === "tokens" && { tokens: missing }),
+              },
+            ]
+          : []),
+        { id: "pause", quality: "保留现有证据和预留，暂停此项", calls: 0 },
       ],
-      recommendation: "increase",
-    });
+      recommendation: hard ? "pause" : "increase",
+    };
+  }
+  private reserve(s: State, r: Route, id: string) {
+    const approval = this.budgetApproval(s, r, id);
+    if (!approval) return true;
+    approve(s, approval);
     return false;
   }
   enableGmail(source: Source) {
@@ -1161,9 +1198,12 @@ export class Project {
     return this.change((s) => {
       for (const approval of s.approvals.filter((a) => a.kind === "budget" && !a.decision)) {
         const selected = route(s, roleRoute(s, approval.task));
-        const shortage = this.shortage(s, selected, approval.task);
-        const dimension = (approval.evidence as { dimension?: "tokens" }).dimension;
-        if ((dimension === "tokens" ? shortage.tokenDeficit : shortage.deficit) <= 0) approval.decision = "superseded";
+        const latest = this.budgetApproval(s, selected, approval.task);
+        if (!latest) approval.decision = "superseded";
+        else if (JSON.stringify(latest.evidence) !== JSON.stringify(approval.evidence)) {
+          approval.decision = "superseded";
+          approve(s, latest);
+        }
       }
       let id: string | undefined;
       let task: Work | undefined;
@@ -1232,6 +1272,7 @@ export class Project {
         if (!task) {
           if (
             !s.config.finalReview ||
+            (s.config.sourceReview && !s.codeValidation) ||
             !s.tasks.every((t) => t.accepted && !hold(s, t.id)) ||
             s.attempts.some(
               (a) =>
@@ -1252,7 +1293,30 @@ export class Project {
           )
         )
           return;
-        const pending = s.incidents.filter((item) => item.status === "open");
+        const pending = s.incidents.filter((item) => {
+          if (item.status !== "open") return false;
+          const task = s.tasks.find((t) => t.id === item.task);
+          const latest = task && s.attempts.findLast((a) => a.task === task.id && a.version === task.version);
+          // Only actual current executor failures can request a diagnosis. Manager/reviewer turns have a human gate.
+          if (
+            !task ||
+            task.cancelled ||
+            task.accepted ||
+            !task.problem ||
+            task.version !== item.version ||
+            latest?.run !== item.run
+          ) {
+            item.status =
+              task || s.attempts.some((a) => a.task === item.task && a.run > item.run && a.result?.outcome === "done")
+                ? "resolved"
+                : "human";
+            return false;
+          }
+          return !task.paused && !hold(s, task.id) && latest.status === "done";
+        });
+        if (!pending.length)
+          for (const approval of s.approvals.filter((a) => a.task === TRIAGE && a.kind === "budget" && !a.decision))
+            approval.decision = "superseded";
         if (!s.config.direct && s.status === "working" && pending.length && !hold(s, TRIAGE)) {
           const manager = route(s, s.config.manager);
           if (!this.reserve(s, manager, TRIAGE)) return;
@@ -1419,7 +1483,7 @@ export class Project {
       const attempt = s.attempts.find((a) => a.run === run);
       if (attempt && attempt.status !== "done") {
         attempt.launch = "started";
-        attempt.result = { outcome: "nothing", session };
+        attempt.result = { outcome: "nothing", session, ...(attempt.result?.usage && { usage: attempt.result.usage }) };
       }
     });
   }
@@ -1428,7 +1492,11 @@ export class Project {
       const a = s.attempts.find((item) => item.run === run);
       if (a && a.status !== "done") {
         a.status = "unknown";
-        a.result = { ...result, session: result.session ?? a.result?.session };
+        a.result = {
+          ...result,
+          session: result.session ?? a.result?.session,
+          usage: mergeUsage(result.usage, a.result?.usage),
+        };
       }
     });
   }
@@ -1461,7 +1529,7 @@ export class Project {
       report: attempt.report ? clip(attempt.report) : undefined,
       tried: classified.tried,
       suggest: classified.suggest,
-      status: "open",
+      status: s.tasks.some((task) => task.id === attempt.task) ? "open" : "human",
       at: new Date().toISOString(),
     });
     return classified;
@@ -1589,16 +1657,64 @@ export class Project {
           !sourceInput(s, proof.source, "reconcile", {
             task: a.task,
             version: a.version,
-            data: { run, evidence: proof.evidence, result, launch },
+            data: {
+              run,
+              evidence: proof.evidence,
+              result,
+              launch,
+              payloadSha256: createHash("sha256")
+                .update(JSON.stringify(payload) ?? "null")
+                .digest("hex"),
+            },
           })
         )
           return;
         requireThat(a.status === "unknown", "只能人工确认执行状态待确认的尝试");
+        requireThat(
+          !(a.result?.session && result.session && a.result.session !== result.session),
+          "核实回执的原会话不匹配",
+        );
+        requireThat(
+          !(a.launch === "started" && launch === "not-started"),
+          "已有明确启动证据，不能直接按未执行释放预算",
+        );
       }
       if (a.status === "done") return;
+      let normalized =
+        result.outcome === "nothing" || (launch === "not-started" && result.outcome === "done")
+          ? undefined
+          : normalizeReceipt(a, result, payload);
+      if (!normalized && !proof && launch === undefined && (a.task === TRIAGE || a.task.startsWith("@triage:"))) {
+        // In-memory callers with an explicit terminal control outcome (without a worker launch) retain the existing
+        // deterministic human fallback. Actual worker/recovery/manual receipts always provide launch/proof.
+        normalized = normalizeReceipt(
+          a,
+          { ...result, outcome: "failed", error: "Invalid manager triage decision" },
+          payload,
+        );
+      }
+      if (!normalized) {
+        requireThat(!proof, "人工核实回执矛盾或缺少可靠终态，继续保留预算预留");
+        a.status = "unknown";
+        a.result = {
+          ...result,
+          outcome: "nothing",
+          error: "Invalid or incomplete terminal receipt; inspect the original attempt",
+          session: result.session ?? a.result?.session,
+          usage: mergeUsage(result.usage, a.result?.usage),
+        };
+        a.launch = launch ?? a.launch;
+        return;
+      }
+      result = normalized.result;
+      payload = normalized.payload;
       a.status = "done";
       a.finished = new Date().toISOString();
-      a.result = { ...result, session: result.session ?? a.result?.session };
+      a.result = {
+        ...result,
+        session: result.session ?? a.result?.session,
+        usage: mergeUsage(result.usage, a.result?.usage),
+      };
       a.launch = launch ?? a.launch;
       const body = object(payload) ? payload : {};
       if (words(body.report)) a.report = body.report.slice(0, 2000);
@@ -1669,6 +1785,8 @@ export class Project {
           task.reason = item.reason.slice(0, 500);
         }
         s.status = "working";
+        for (const incident of s.incidents.filter((i) => i.task === PLAN && i.run < a.run && i.status !== "resolved"))
+          incident.status = "resolved";
       } else if (a.task === FINAL) {
         if (a.version !== this.finalVersion(s)) return;
         const strict = s.config.reviewRoute !== undefined;
@@ -1692,7 +1810,13 @@ export class Project {
           body.pass === true &&
           words(body.report) &&
           (!strict || (a.route.id === s.config.reviewRoute && proof !== undefined));
-        if (s.review && proof) a.reviewEvidence = proof;
+        if (s.review) {
+          if (proof) a.reviewEvidence = proof;
+          for (const incident of s.incidents.filter(
+            (i) => i.task === FINAL && i.run < a.run && i.status !== "resolved",
+          ))
+            incident.status = "resolved";
+        }
         if (!s.review && strict && body.pass === true && !proof) {
           return this.failure(
             s,
