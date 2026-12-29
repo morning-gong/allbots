@@ -433,3 +433,45 @@ test("new checkpoint authority requires the original local start owner; legacy m
     f.close();
   }
 });
+
+test("publisher whitelist cannot restore an output reused from an older attempt and absent from this retry", () => {
+  const alpha = { ...task("alpha"), outputs: [...task("alpha").outputs, { name: "alpha-more.txt", equals: "final" }] };
+  const c = config([alpha, task("beta"), task("gamma")]);
+  c.memorySharing!.checkpointPublishers!.alpha = ["alpha.txt", "alpha-more.txt"];
+  const f = fixture(c);
+  try {
+    const [a, b] = f.attempts;
+    const oldScope = scope(f.p, a);
+    const old = f.p.publishCheckpoint(oldScope, request("prior-draft", "alpha.txt", "First attempt draft"));
+    f.p.receive(
+      a.run,
+      { outcome: "done" },
+      { artifact: { "alpha.txt": "final", "alpha-more.txt": "not verified" } },
+      "started",
+    );
+    assert.equal(f.p.state().tasks[0].reuse?.["alpha.txt"], "final");
+    f.p.control(owner("retry-remaining"), "alpha", "retry", { route: "exec", change: "Complete missing output only" });
+    const retry = f.p.claim()!;
+    assert.equal(retry.task, "alpha");
+    assert.equal(retry.version, a.version);
+    assert.deepEqual(
+      retry.outputs.map((o) => o.name),
+      ["alpha-more.txt"],
+    );
+    const current = scope(f.p, retry),
+      reader = scope(f.p, b);
+    rejects(
+      () => f.p.publishCheckpoint(current, request("reuse-forbidden", "alpha.txt", "Cannot republish reused output")),
+      "unauthorized",
+    );
+    const newDraft = f.p.publishCheckpoint(
+      current,
+      request("remaining", "alpha-more.txt", "Current unfinished output"),
+    );
+    assert.deepEqual(f.p.readCheckpointIndex(reader, target(retry)), [newDraft]);
+    rejects(() => f.p.readCheckpoint(reader, read(old)), "stale");
+    assert.deepEqual(f.p.checkpointHistory(), [old, newDraft]);
+  } finally {
+    f.close();
+  }
+});
