@@ -17,6 +17,9 @@ const MAX_READERS = 64;
 const MAX_GRANTS = 64;
 const SECTION_LIMIT = { tasks: 128, attempts: 128, incidents: 128, decisions: 128, artifacts: 256 };
 const SECTION_BYTES = { tasks: 24_000, attempts: 10_000, incidents: 8_000, decisions: 6_000, artifacts: 14_000 };
+const IDEA_LIMIT = 128;
+const IDEA_BYTES = 8_000;
+const IDEA_AFFECTED_LIMIT = 32;
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const own = Object.hasOwn;
@@ -120,6 +123,17 @@ type IncidentView = {
   at?: string;
 };
 type DecisionView = { id: number; task: string; kind: string; decision?: string };
+type IdeaView = {
+  key: string;
+  request: { targetTask?: string; baseVersion?: number; mode: string };
+  receivedAt?: string;
+  status: string;
+  targetRun?: number;
+  attempt?: number;
+  proposal?: { sha256?: string; affected?: readonly string[] };
+  decision?: string;
+  automatic?: { task?: string; calls?: number };
+};
 export type MemoryState = {
   config: ConfigView;
   status: string;
@@ -127,6 +141,7 @@ export type MemoryState = {
   attempts: readonly AttemptView[];
   incidents: readonly IncidentView[];
   approvals: readonly DecisionView[];
+  ideas?: readonly IdeaView[];
   inputs?: readonly { at?: string }[];
   review?: boolean;
   confirmed?: boolean;
@@ -167,6 +182,19 @@ type MemoryIncident = {
   at?: string;
 };
 type MemoryDecision = { id: number; task: string; kind: string; status: string };
+type MemoryIdea = {
+  key: string;
+  mode: "manager" | "suggestion";
+  targetTask?: string;
+  baseVersion?: number;
+  receivedAt?: string;
+  status: string;
+  targetRun?: number;
+  attempt?: number;
+  proposal?: { sha256: string; affected: string[]; omittedAffected: number };
+  decision?: string;
+  automatic?: { task: string; calls: number };
+};
 /** A proven descriptor from the existing, authoritative memory-evidence index. No raw text is accepted here. */
 export type MemoryArtifactDescriptor = {
   kind: "artifact" | "source";
@@ -199,8 +227,12 @@ type MemoryContent = {
   attempts: MemoryAttempt[];
   incidents: MemoryIncident[];
   decisions: MemoryDecision[];
+  /** Present only when the project actually has idea records; old no-idea snapshots remain byte-compatible. */
+  ideas?: MemoryIdea[];
   artifacts: MemoryArtifact[];
-  omitted: Record<keyof typeof SECTION_LIMIT | "dependencies" | "historicalAttempts" | "unindexedArtifacts", number>;
+  omitted: Record<keyof typeof SECTION_LIMIT | "dependencies" | "historicalAttempts" | "unindexedArtifacts", number> & {
+    ideas?: number;
+  };
 };
 export type ProjectMemory = MemoryContent & { format: typeof FORMAT; revision: string; updatedAt: string | null };
 
@@ -229,10 +261,28 @@ const incidentKinds = [
 ];
 const approvalKinds = ["budget", "conflict", "quality", "acceptance"];
 const decisionIds = ["accept", "revise", "keep", "pause", "increase", "retry", "triaged", "superseded"];
-const referenceTask = (value: string, known: Set<string>) =>
-  known.has(value) ||
-  ["@plan", "@review", "@triage", "@accept"].includes(value) ||
-  (value.startsWith("@triage:") && known.has(value.slice("@triage:".length)));
+const referenceTask = (value: string, known: Set<string>, knownIdeas: Set<string>) =>
+  typeof value === "string" &&
+  (known.has(value) ||
+    knownIdeas.has(value) ||
+    ["@plan", "@review", "@triage", "@accept"].includes(value) ||
+    (value.startsWith("@triage:") && known.has(value.slice("@triage:".length))));
+const ideaStates = [
+  "queued",
+  "reviewing",
+  "awaiting-decision",
+  "applied",
+  "dismissed",
+  "noted",
+  "stale",
+  "failed",
+  "superseded",
+];
+const ideaDecisions = ["adopt", "dismiss", "choice", "automatic-owner-policy", "superseded", "pause", "increase"];
+const ideaId = (key: unknown) =>
+  typeof key === "string" && /^@idea:[1-9][0-9]{0,15}$/.test(key) && positive(Number(key.slice(6))) ? key : undefined;
+const safeIdeaDecision = (decision: unknown) =>
+  typeof decision === "string" && decision ? oneOf(decision, ideaDecisions, "decided") : undefined;
 const safeTime = (v: unknown) => {
   if (typeof v !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(v)) return;
   const at = Date.parse(v);
@@ -264,7 +314,7 @@ function objective(value: unknown, max = 512): Objective {
   return { text };
 }
 
-function timeOf(state: MemoryState) {
+function timeOf(state: MemoryState, ideas: readonly MemoryIdea[]) {
   let latest: string | null = null;
   const include = (value: unknown) => {
     const date = safeTime(value);
@@ -276,6 +326,7 @@ function timeOf(state: MemoryState) {
     include(attempt.finished);
   }
   for (const incident of state.incidents) include(incident.at);
+  for (const idea of ideas) include(idea.receivedAt);
   return latest;
 }
 const revisionFor = (content: MemoryContent) => hash(JSON.stringify({ format: FORMAT, ...content }));
@@ -297,6 +348,53 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
   validateMemorySharing(state.config);
   const known = new Set(state.config.tasks.map((task) => task.id));
   const tasks = state.tasks.filter((t) => known.has(t.id) && positive(t.version));
+  const attemptsByRun = new Map<number, AttemptView | null>();
+  for (const attempt of state.attempts) attemptsByRun.set(attempt.run, attemptsByRun.has(attempt.run) ? null : attempt);
+  const rawIdeas: readonly IdeaView[] = Array.isArray(state.ideas) ? state.ideas : [];
+  const ideaCounts = new Map<string, number>();
+  for (const i of rawIdeas) {
+    const key = ideaId(i?.key);
+    if (key) ideaCounts.set(key, (ideaCounts.get(key) ?? 0) + 1);
+  }
+  const ideas: MemoryIdea[] = [];
+  for (const i of rawIdeas) {
+    const key = ideaId(i?.key),
+      req = i?.request;
+    if (!key || ideaCounts.get(key) !== 1 || !req || (req.mode !== "manager" && req.mode !== "suggestion")) continue;
+    const targetTask = req.targetTask,
+      baseVersion = req.baseVersion;
+    if (targetTask !== undefined || baseVersion !== undefined || req.mode === "suggestion") {
+      if (typeof targetTask !== "string" || !known.has(targetTask) || !positive(baseVersion)) continue;
+    }
+    const target = positive(i.targetRun) ? attemptsByRun.get(i.targetRun) : undefined;
+    const advice = positive(i.attempt) ? attemptsByRun.get(i.attempt) : undefined;
+    const proposalHash = safeHash(i.proposal?.sha256);
+    const rawAffected: readonly unknown[] = Array.isArray(i.proposal?.affected) ? i.proposal.affected : [];
+    const affected = [...new Set(rawAffected.filter((id): id is string => typeof id === "string" && known.has(id)))]
+      .sort(order)
+      .slice(0, IDEA_AFFECTED_LIMIT);
+    const autoTask = i.automatic?.task,
+      autoCalls = i.automatic?.calls;
+    ideas.push({
+      key,
+      mode: req.mode,
+      targetTask,
+      baseVersion,
+      receivedAt: safeTime(i.receivedAt),
+      status: oneOf(i.status, ideaStates),
+      targetRun: target && target.task === targetTask && target.version === baseVersion ? target.run : undefined,
+      attempt: advice && advice.task === key && positive(advice.version) ? advice.run : undefined,
+      ...(proposalHash && {
+        proposal: { sha256: proposalHash, affected, omittedAffected: rawAffected.length - affected.length },
+      }),
+      decision: safeIdeaDecision(i.decision),
+      ...(i.status === "applied" &&
+        typeof autoTask === "string" &&
+        known.has(autoTask) &&
+        positive(autoCalls) && { automatic: { task: autoTask, calls: autoCalls } }),
+    });
+  }
+  const knownIdeas = new Set(ideas.map((i) => i.key));
   const latest = new Map<string, AttemptView>();
   const system = new Set(["@plan", "@review", "@triage"]);
   let ignoredHistory = 0;
@@ -306,6 +404,7 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
       !positive(attempt.version) ||
       !(
         known.has(attempt.task) ||
+        knownIdeas.has(attempt.task) ||
         system.has(attempt.task) ||
         (attempt.task.startsWith("@triage:") && known.has(attempt.task.slice("@triage:".length)))
       )
@@ -379,13 +478,33 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
     content.omitted[section]++;
     return false;
   }
+  if (rawIdeas.length) {
+    content.ideas = [];
+    content.omitted.ideas = rawIdeas.length - ideas.length;
+    const rank = (i: MemoryIdea) =>
+      i.status === "awaiting-decision" ? 0 : i.status === "reviewing" ? 1 : i.status === "queued" ? 2 : 3;
+    let size = 0;
+    // Give pending owner decisions a bounded place before historical work can consume the snapshot.
+    for (const idea of ideas.sort((a, b) => rank(a) - rank(b) || Number(b.key.slice(6)) - Number(a.key.slice(6)))) {
+      const n = byteSize(idea) + 1;
+      if (content.ideas.length >= IDEA_LIMIT || size + n > IDEA_BYTES) {
+        content.omitted.ideas++;
+        continue;
+      }
+      content.ideas.push(idea);
+      if (byteSize(content) > MEMORY_BYTES - 1024) {
+        content.ideas.pop();
+        content.omitted.ideas++;
+        continue;
+      }
+      size += n;
+    }
+  }
   const currentTasks = [...tasks].sort((a, b) => order(a.id, b.id));
   const sourceTasks = new Set(state.config.workspace?.tasks ?? []);
   // The project evidence resolver owns provenance, dependency and regeneration checks. The pure view may not infer
   // a producer just from a byte match or assume every ordinary reused output came from the task's acceptedRun.
   // A caller without an index gets explicit omissions, not candidate evidence from an unchecked raw receipt.
-  const attemptsByRun = new Map<number, AttemptView | null>();
-  for (const attempt of state.attempts) attemptsByRun.set(attempt.run, attemptsByRun.has(attempt.run) ? null : attempt);
   const descriptors = new Map<string, readonly MemoryArtifactDescriptor[]>();
   const sourceDescriptors = new Map<string, MemoryArtifact>();
   const producer = (task: TaskView, descriptor: MemoryArtifactDescriptor) => {
@@ -471,7 +590,7 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
   }
   // Latest/open decisions and incidents first so an old resolved history cannot push current blockers off the view.
   for (const incident of [...state.incidents]
-    .filter((i) => referenceTask(i.task, known) && positive(i.id) && positive(i.run) && positive(i.version))
+    .filter((i) => referenceTask(i.task, known, knownIdeas) && positive(i.id) && positive(i.run) && positive(i.version))
     .sort((a, b) => Number(a.status === "resolved") - Number(b.status === "resolved") || b.id - a.id)) {
     append("incidents", {
       id: incident.id,
@@ -484,17 +603,23 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
     });
   }
   for (const approval of [...state.approvals]
-    .filter((a) => referenceTask(a.task, known) && positive(a.id))
+    .filter(
+      (a) =>
+        referenceTask(a.task, known, knownIdeas) && positive(a.id) && (a.kind !== "idea" || knownIdeas.has(a.task)),
+    )
     .sort((a, b) => Number(!!a.decision) - Number(!!b.decision) || b.id - a.id)) {
     append("decisions", {
       id: approval.id,
       task: approval.task,
-      kind: oneOf(approval.kind, approvalKinds),
-      status: approval.decision
-        ? /^apply-\d{1,8}$/.test(approval.decision)
-          ? "applied-revision"
-          : oneOf(approval.decision, decisionIds, "decided")
-        : "pending",
+      kind: approval.kind === "idea" ? "idea" : oneOf(approval.kind, approvalKinds),
+      status:
+        approval.kind === "idea"
+          ? (safeIdeaDecision(approval.decision) ?? "pending")
+          : approval.decision
+            ? /^apply-\d{1,8}$/.test(approval.decision)
+              ? "applied-revision"
+              : oneOf(approval.decision, decisionIds, "decided")
+            : "pending",
     });
   }
   for (const task of currentTasks) {
@@ -537,7 +662,7 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
   const result: ProjectMemory = {
     format: FORMAT,
     revision: revisionFor(content),
-    updatedAt: timeOf(state),
+    updatedAt: timeOf(state, ideas),
     ...content,
   };
   required(byteSize(result) <= MEMORY_BYTES, "Memory snapshot exceeded bounded representation");

@@ -517,6 +517,151 @@ test("revision is stable when irrelevant source data/time/order change, but chan
   assert.notEqual(buildProjectMemory(changed)!.revision, original.revision);
 });
 
+test("optional idea metadata is bounded, identity checked, and never contains the private suggestion or proposal text", () => {
+  const original = fixture();
+  assert.deepEqual(
+    buildProjectMemory({ ...original, ideas: [] }),
+    buildProjectMemory(original),
+    "no-idea snapshots stay byte-compatible",
+  );
+  const ideas = [
+    {
+      key: "@idea:1",
+      request: { id: "private request " + raw, text: raw, targetTask: "build", baseVersion: 2, mode: "suggestion" },
+      source: { entry: "private-entry", actor: raw },
+      receivedAt: "2026-12-03T01:00:00.000Z",
+      status: "awaiting-decision",
+      targetRun: 3,
+      attempt: 7,
+      basis: { fingerprint: raw },
+      proposal: {
+        sha256: "a".repeat(64),
+        affected: ["build", "future-task", "compare", "../path", "build"],
+        advice: { report: raw, patch: { input: path } },
+      },
+      decision: "private-choice-" + raw,
+      automatic: { task: "future-task", calls: 2 },
+      privateHostPath: path,
+    },
+    {
+      key: "@idea:2",
+      request: { text: raw, mode: "manager" },
+      status: "applied",
+      targetRun: 3,
+      attempt: 3,
+      automatic: { task: "compare", calls: 1 },
+      decision: "automatic-owner-policy",
+      proposal: { sha256: "b".repeat(64), affected: ["compare"] },
+    },
+    {
+      key: "@idea:3",
+      request: { text: raw, mode: "suggestion", targetTask: "unknown-task", baseVersion: 1 },
+      status: "queued",
+    },
+    { key: "@idea:4", request: { text: raw, mode: "manager" }, status: "queued" },
+    { key: "@idea:4", request: { text: raw, mode: "manager" }, status: "queued" },
+    { key: "@idea:../hidden", request: { text: raw, mode: "manager" }, status: "queued" },
+  ];
+  const state: MemoryState = {
+    ...original,
+    ideas,
+    attempts: [
+      ...original.attempts,
+      {
+        run: 7,
+        task: "@idea:1",
+        version: 1,
+        route: { id: "manager" },
+        status: "done",
+        at: later,
+        result: { outcome: "done" },
+      },
+    ],
+    approvals: [
+      ...original.approvals,
+      { id: 3, task: "@idea:1", kind: "idea", decision: "choice" },
+      { id: 4, task: "@idea:1", kind: "budget" },
+      { id: 5, task: "@idea:3", kind: "idea" },
+      { id: 6, task: "build", kind: "idea" },
+    ],
+  };
+  const view = buildProjectMemory(state)!;
+  assert.deepEqual(
+    view.ideas?.map((i) => i.key),
+    ["@idea:1", "@idea:2"],
+  );
+  assert.equal(view.omitted.ideas, 4);
+  assert.deepEqual(view.ideas?.[0], {
+    key: "@idea:1",
+    mode: "suggestion",
+    targetTask: "build",
+    baseVersion: 2,
+    receivedAt: "2026-12-03T01:00:00.000Z",
+    status: "awaiting-decision",
+    targetRun: 3,
+    attempt: 7,
+    proposal: { sha256: "a".repeat(64), affected: ["build", "compare"], omittedAffected: 3 },
+    decision: "decided",
+  });
+  assert.deepEqual(view.ideas?.[1].automatic, { task: "compare", calls: 1 });
+  assert.equal(view.ideas?.[1].targetRun, undefined);
+  assert.equal(view.ideas?.[1].attempt, undefined);
+  assert.equal(view.ideas?.[1].decision, "automatic-owner-policy");
+  assert.ok(view.attempts.some((a) => a.task === "@idea:1" && a.run === 7));
+  assert.deepEqual(
+    view.decisions.filter((a) => a.task.startsWith("@idea:")).map((a) => [a.task, a.kind, a.status]),
+    [
+      ["@idea:1", "budget", "pending"],
+      ["@idea:1", "idea", "choice"],
+    ],
+  );
+  assert.equal(view.updatedAt, "2026-12-03T01:00:00.000Z");
+  const encoded = JSON.stringify(view);
+  for (const hidden of [
+    raw,
+    path,
+    "private request",
+    "private-entry",
+    "future-task",
+    "unknown-task",
+    "privateHostPath",
+    "../hidden",
+    '"basis":',
+    '"advice":',
+    '"text":"' + raw,
+  ])
+    assert.ok(!encoded.includes(hidden), hidden);
+  ideas[0].request.text = "raw private suggestion changed";
+  ideas[0].decision = "another arbitrary option";
+  assert.equal(buildProjectMemory(state)!.revision, view.revision);
+  ideas[0].status = "reviewing";
+  assert.notEqual(buildProjectMemory(state)!.revision, view.revision);
+});
+
+test("large idea history retains open decisions, counts every omitted entry and obeys the total UTF-8 limit", () => {
+  const original = fixture();
+  const ideas = Array.from({ length: 600 }, (_, i) => ({
+    key: "@idea:" + (i + 1),
+    request: { mode: "manager", text: raw, targetTask: "build", baseVersion: 2 },
+    receivedAt: later,
+    status: i === 0 ? "awaiting-decision" : i === 599 ? "reviewing" : "applied",
+    proposal: {
+      sha256: "a".repeat(64),
+      affected: ["build", "compare", ...Array.from({ length: 60 }, () => path)],
+      report: raw,
+    },
+  }));
+  const view = buildProjectMemory({ ...original, ideas })!;
+  assert.equal(view.ideas?.[0].key, "@idea:1");
+  assert.equal(view.ideas?.[1].key, "@idea:600");
+  assert.ok(view.omitted.ideas! > 0);
+  assert.equal(view.ideas!.length + view.omitted.ideas!, ideas.length);
+  assert.ok(view.tasks.length && view.attempts.length && view.artifacts.length);
+  assert.ok(Buffer.byteLength(JSON.stringify(view)) <= MEMORY_BYTES);
+  assert.ok(!JSON.stringify(view).includes(raw));
+  assert.ok(!JSON.stringify(view).includes(path));
+});
+
 test("oversized memory keeps all categories represented, full digests and exact section omission counts", () => {
   const ids = Array.from({ length: 128 }, (_, i) => "task" + String(i).padStart(3, "0"));
   const tasks = ids.map((id) => {
