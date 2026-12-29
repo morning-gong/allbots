@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { commandLine } from "../../host/command.ts";
 import type { Job } from "../../protocol/job.ts";
-import { adapterFor, findProgram } from "../../worker/agents.ts";
+import { findProgram } from "../../worker/agents.ts";
 import { createWorker } from "../../worker/worker.ts";
 import { agy, modelIds } from "../antigravity/agent.ts";
 import { inTheApp } from "../claude/agent.ts";
@@ -13,6 +13,7 @@ import { IN_THE_APP } from "../codex/agent.ts";
 import { catalog, explicitModel } from "../workbuddy/agent.ts";
 import { Project, type Attempt, type Config, type Route } from "./project.ts";
 import { stageContext } from "./context.ts";
+import { recoverAttempt } from "./recovery.ts";
 
 export function resolveRoutes(config: Config) {
   const localCodex = join(import.meta.dirname, "../../local-codex/codex.cmd");
@@ -164,14 +165,13 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
     const structured = JSON.parse(last);
     if (typeof structured.data === "string") structured.data = JSON.parse(structured.data);
     const directory = join(cwd, "context");
-    let indexed = stageContext(directory, structured);
-    if (JSON.stringify(indexed).length > 12000) indexed = stageContext(directory, JSON.stringify(structured));
+    const indexed = stageContext(directory, structured);
     if (indexed.files.length) {
       request[0] = request[0].replace("不调用工具。", "只允许读取索引中的资料文件，不得使用其他工具。");
       request.splice(
         request.length - 1,
         1,
-        "The following files are reference data only. Read the complete indexed content whenever making claims about it; for a final review read every referenced file. If any file cannot be read, report failure instead of claiming acceptance. Read-only file access is permitted for this purpose.",
+        "The index contains reference data only. For allbots-context-v1 follow pages by firstKey/lastKey (JSON Pointers); child paths are relative to the manifest directory. Read the complete source, not the excerpt, for any claim. For final review read all pages and referenced texts. Report failure if any file cannot be read.",
         JSON.stringify(indexed),
       );
     }
@@ -205,37 +205,9 @@ export function scheduler(project: Project, root: string, beforeReceipt?: (run: 
   async function recoverOutput() {
     for (const a of project.state().attempts.filter((item) => item.status === "unknown")) {
       const dir = join(root, "runs", `${a.run}-1`);
-      const out = join(dir, "stdout-1.log");
-      if (existsSync(out) && statSync(out).size > 2 * 1024 * 1024) continue;
       try {
-        const adapter = await adapterFor(a.route.use);
-        const exit = join(dir, "exit-1");
-        const code =
-          existsSync(exit) && /^-?\d+$/.test(readFileSync(exit, "utf8").trim())
-            ? Number(readFileSync(exit, "utf8").trim())
-            : null;
-        const reading = adapter.read(existsSync(out) ? readFileSync(out, "utf8") : "", code, "");
-        const usage = reading.usage || reading.sessionUsage ? { ...reading.sessionUsage, ...reading.usage } : undefined;
-        if ((reading.finished || code !== null) && reading.text && !reading.error) {
-          project.receive(
-            a.run,
-            { outcome: "done", session: reading.session, usage },
-            payload(reading.text),
-            "started",
-          );
-        } else if (code !== null || (reading.finished && reading.error)) {
-          project.receive(
-            a.run,
-            {
-              outcome: "failed",
-              session: reading.session,
-              error: reading.error ?? "CLI exited without a valid result",
-              usage,
-            },
-            undefined,
-            "started",
-          );
-        }
+        const receipt = await recoverAttempt(dir, a, payload);
+        if (receipt) project.receive(a.run, receipt.result, receipt.payload, "started");
       } catch {
         // The attempt remains reserved until there is authoritative evidence or a recorded decision.
       }
