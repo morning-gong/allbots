@@ -219,13 +219,23 @@ function capture(root: string, state: State, task: Work, a: Attempt): SourceEvid
 }
 function sourceText(e: SourceEvidence, name: string, files = sourceReviewFiles(e)) {
   const prefix = "@source/run-" + e.run;
+  // An exact rename must not launder the sensitivity of its previous filename.
+  const sensitive = new Set(e.changes.filter((c) => sensitivePath(c.path)).map((c) => c.path));
+  for (let previous = -1; previous !== sensitive.size;) {
+    previous = sensitive.size;
+    for (const rename of e.renames)
+      if (sensitive.has(rename.from) || sensitive.has(rename.to)) {
+        sensitive.add(rename.from);
+        sensitive.add(rename.to);
+      }
+  }
   if (name === prefix) {
     // Even summaries contain rename paths. Do not reveal a secret path indirectly through a summary.
-    if (e.changes.some((c) => sensitivePath(c.path))) fail("secret");
+    if (sensitive.size) fail("secret");
   } else {
     const change = e.changes[Number(name.slice(prefix.length + 8)) - 1];
     if (!name.startsWith(prefix + "/change-") || !change) fail("not-found");
-    if (sensitivePath(change.path)) fail("secret");
+    if (sensitive.has(change.path)) fail("secret");
   }
   if (!Object.hasOwn(files, name)) return fail("not-found");
   return files[name];

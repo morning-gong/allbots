@@ -1,7 +1,7 @@
 // No current accepted file may be inferred from a guessed name, stale version, or unverified source checkout.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -210,7 +210,10 @@ test("a secret source path never becomes a readable change or discloses its path
     const a = f.project.claim()!,
       w = f.config.workspace!;
     const cwd = isolatedCwd(w.repository, join(f.root, "runs", a.run + "-1"), w.base);
-    writeFileSync(join(cwd, ".env"), "PASSWORD=hidden-secret-value");
+    // A staged secret path renamed to an innocuous name must remain sensitive, even if its content has no token pattern.
+    writeFileSync(join(cwd, ".env"), "opaque confidential content");
+    execFileSync("git", ["-C", cwd, "add", ".env"], { stdio: "ignore" });
+    renameSync(join(cwd, ".env"), join(cwd, "public.txt"));
     writeFileSync(join(cwd, "code.txt"), "nonsecret edited code\n");
     f.project.receive(a.run, { outcome: "done" }, { artifact: { "review.txt": "pass" } }, "started");
     const state = f.project.state(),
@@ -221,6 +224,10 @@ test("a secret source path never becomes a readable change or discloses its path
     );
     assert.throws(
       () => readProjectEvidence(f.root, state, req(a.run, 1, prefix + "/change-1", "source")),
+      denied("secret"),
+    );
+    assert.throws(
+      () => readProjectEvidence(f.root, state, req(a.run, 1, prefix + "/change-3", "source")),
       denied("secret"),
     );
     assert.throws(() => readProjectEvidence(f.root, state, req(a.run, 1, prefix, "source")), denied("secret"));
