@@ -34,6 +34,11 @@ export function normalizedUsage(values: Partial<Record<UsageField, unknown>>, pa
     const flags = partial.filter((field) => result[field] !== undefined);
     if (flags.length) result.partial = flags;
   }
+  if (result.input !== undefined && result.cached !== undefined && result.cached > result.input) {
+    // An inclusive input cannot be smaller than its cached subset. Retain that subset as a proven lower bound.
+    result.input = result.cached;
+    result.partial = USAGE_FIELDS.filter((field) => field === "input" || result.partial?.includes(field));
+  }
   return Object.keys(result).length ? result : undefined;
 }
 
@@ -91,7 +96,7 @@ export function usageDelta(total: Usage, baseline: Usage | undefined): Usage | u
     rise[field] = now - before;
     if (!usageMeasured(total, field)) (rise.partial ??= []).push(field);
   }
-  return Object.keys(rise).length ? rise : undefined;
+  return normalizedUsage(rise, rise.partial);
 }
 
 /** Managed projects launch a new session for each attempt. Restart recovery may use this same zero-baseline rule. */

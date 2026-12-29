@@ -55,6 +55,24 @@
           "items": { "enum": ["input", "output", "cached", "cost"] }
         }
       },
+      "allOf": [
+        {
+          "if": { "required": ["partial"], "properties": { "partial": { "contains": { "const": "input" } } } },
+          "then": { "required": ["input"] }
+        },
+        {
+          "if": { "required": ["partial"], "properties": { "partial": { "contains": { "const": "output" } } } },
+          "then": { "required": ["output"] }
+        },
+        {
+          "if": { "required": ["partial"], "properties": { "partial": { "contains": { "const": "cached" } } } },
+          "then": { "required": ["cached"] }
+        },
+        {
+          "if": { "required": ["partial"], "properties": { "partial": { "contains": { "const": "cost" } } } },
+          "then": { "required": ["cost"] }
+        }
+      ],
       "additionalProperties": false
     },
     "ask": {

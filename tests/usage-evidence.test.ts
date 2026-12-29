@@ -150,6 +150,12 @@ test("Codex and Claude preserve absence, partial counts, and actual zero; inclus
     output: 3,
     cached: 8,
   });
+  assert.deepEqual(freshReadingUsage(codexReceipt({ input_tokens: 3, output_tokens: 1, cached_input_tokens: 120 })), {
+    input: 120,
+    output: 1,
+    cached: 120,
+    partial: ["input"],
+  });
   assert.deepEqual(freshReadingUsage(codexReceipt({ input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 })), {
     input: 0,
     output: 0,
