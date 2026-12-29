@@ -169,4 +169,3 @@ node scripts/project-manager-demo.ts ./autoloop-single --run --single
 For projects starting with an owner goal instead of prewritten task cards, see [goal proposals](../../docs/goal-proposals.md). The owner-prepared envelope, one-shot planning authorization, and exact proposal confirmation are separate gates.
 
 To require an independent review of actual Git differences and an owner-run integrated test rather than only textual task receipts, use the opt-in procedure in [source review](../../docs/source-review.md). No workflow automatically merges or pushes.
-
