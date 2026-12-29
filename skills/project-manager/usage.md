@@ -168,4 +168,15 @@ node scripts/project-manager-demo.ts ./autoloop-single --run --single
 
 For projects starting with an owner goal instead of prewritten task cards, see [goal proposals](../../docs/goal-proposals.md). The owner-prepared envelope, one-shot planning authorization, and exact proposal confirmation are separate gates.
 
+#### 同一个四问草稿自动生成 DAG
+
+四问保存完成后，不必手工编写任务清单，也无需改项目号或入口。原手工 prepare/confirm 路径继续可用；如果选择自动拆分，执行以下流程：
+
+1. 用 project status 查看原草稿答案。创建 owner-envelope.json，填写经负责人确认的 entries、manager、routes（实际登记的 App/模型/程序）、pools、maxTasks（1–32）、maxTaskCalls（1–8）及可选 reviewRoute、finalReview、humanAcceptance、workspace、sourceReview、tokenBudgets。不要填 tasks；goal、acceptance、entry 可省略并从原四问逐字继承，若填写必须完全一致。inputs 可写额外的资料范围，未填写为空。manager 和 budget 四问的自由文本会绑定授权版本，但不会自动转换成路线或数值权限；负责人必须确认这份结构化 envelope。
+2. `project goal-prepare <原项目> <owner-envelope.json>` 只保存授权边界和哈希，不调用模型。向负责人呈报授权边界、预留的一次规划调用及适用的 Token 预算（不是厂商硬 Token 上限）。取得负责人对该授权哈希的明确同意后，再执行 `project goal-plan <原项目> <authorization>`。
+3. 经理只返回候选 DAG 与预算；展示 config、assignments、planningUsage 和新 revision。负责人检查全部任务、依赖、验收和预算，另一次明确确认 revision 后执行 `project confirm <原项目> <revision>`。规划回执已计入任务池；确认不会再发一次 @plan。旧的授权哈希不能用于确认。
+4. 修改任何四问答案（即使改回原文）或未消费授权 envelope 都会使旧授权和候选失效。若还未消费规划授权，可在原项目重新 goal-prepare。若授权已消费，则保留该调用及回执，不允许同一项目重复规划或转向手工 prepare 绕过计账；新的规划须使用新的项目编号和单独用户授权。回执不明时，只可使用旧哈希恢复已有终态证据，不自动重发，恢复出的过期候选也不能确认。
+
+源码独立复核项目若显示等待负责人联合验证，须在负责人自己控制的集成 checkout 汇总并审查各隔离分支，再按使用说明提交真实的 code-validate 请求（含明确本地代码运行确认）。模型输出的通过报告不能代替这一步。
+
 To require an independent review of actual Git differences and an owner-run integrated test rather than only textual task receipts, use the opt-in procedure in [source review](../../docs/source-review.md). No workflow automatically merges or pushes.

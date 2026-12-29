@@ -34,6 +34,7 @@ type Draft = {
   createdAt: string;
   answers?: Record<string, Answer>;
   dirty?: boolean;
+  answerVersion?: number;
   proposal?: { revision: string; config: Config; changes: Change[]; answers?: Record<string, string> };
 };
 const file = (root: string) => join(root, "intake.json");
@@ -44,13 +45,13 @@ export function readDraft(root: string): Draft | undefined {
 }
 
 export function startDraft(root: string, entry: string) {
-  if (existsSync(join(root, "goal-intake.json"))) throw new Error("Goal authorization already exists");
   if (existsSync(join(root, "project.db"))) throw new Error("项目已启动，请查看 status");
   const existing = readDraft(root);
   if (existing) {
     if (entry !== existing.entry) throw new Error("继续草稿时请使用原发起入口");
     return draftStatus(existing);
   }
+  if (existsSync(join(root, "goal-intake.json"))) throw new Error("Goal authorization already exists");
   if (!/^[a-z][a-z0-9-]{0,47}$/.test(entry ?? "")) throw new Error("请指定发起入口");
   privateDirectory(root);
   return withIntakeLock(root, () => {
@@ -99,6 +100,7 @@ export function answerDraft(root: string, draft: Draft, id: string, text: string
   return save(root, {
     ...draft,
     dirty: true,
+    answerVersion: (draft.answerVersion ?? 0) + 1,
     answers: { ...draft.answers, [id]: { text, at: new Date().toISOString() } },
   });
 }
@@ -118,12 +120,13 @@ function differences(before: unknown, after: unknown, field = ""): Change[] {
 }
 
 export function prepare(root: string, draft: Draft, config: Config) {
+  if (existsSync(join(root, "goal-intake.json"))) throw new Error("Goal draft must use goal-plan and confirm");
   Project.validate(config);
   if (!config.entries.includes(draft.entry)) throw new Error("方案须包含草稿的发起入口");
   const pending = questions.filter((item) => !draft.answers?.[item.id]);
   if (pending.length) throw new Error(`先逐项保存答案：${pending.map((item) => item.id).join("、")}`);
   const revision = createHash("sha256")
-    .update(JSON.stringify([config, draft.answers]))
+    .update(JSON.stringify([config, draft.answers, draft.answerVersion ?? 0]))
     .digest("hex");
   if (draft.proposal?.revision === revision && !draft.dirty) return draftStatus(draft);
   const answers = Object.fromEntries(Object.entries(draft.answers ?? {}).map(([id, answer]) => [id, answer.text]));
@@ -132,6 +135,28 @@ export function prepare(root: string, draft: Draft, config: Config) {
     ...differences(draft.proposal?.answers ?? {}, answers, "answers"),
   ];
   return save(root, { ...draft, dirty: false, proposal: { revision, config, changes, answers } });
+}
+
+/** Hash all four answers and the version; a changed then reverted answer must not revive an old authorization. */
+export function questionnaire(draft: Draft) {
+  const answers = draft.answers ?? {};
+  const pending = questions.filter((q) => !answers[q.id]);
+  const revision = createHash("sha256")
+    .update(
+      JSON.stringify([
+        draft.entry,
+        draft.createdAt,
+        draft.answerVersion ?? 0,
+        questions.map((q) => [q.id, answers[q.id] ?? null]),
+      ]),
+    )
+    .digest("hex");
+  return {
+    entry: draft.entry,
+    revision,
+    pending,
+    answers: Object.fromEntries(questions.flatMap((q) => (answers[q.id] ? [[q.id, answers[q.id].text]] : []))),
+  };
 }
 
 export function draftRevision(draft?: Draft) {

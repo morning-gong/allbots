@@ -57,6 +57,23 @@ function keyFor(root: string, entry: string) {
 
 const show = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 
+function combinedValidationAction(id: string, state: ReturnType<Project["state"]>) {
+  if (state.codeReviewGate?.status !== "awaiting-owner-combined-validation") return undefined;
+  return {
+    required: "owner-only",
+    instruction:
+      "Inspect and combine the isolated worktree changes in your own clean integration checkout. Explicitly approve the local Node test command before running it.",
+    command: "agent-autoloop project code-validate " + id + " <owner-test-request.json>",
+    request: {
+      checkout: "path to owner-controlled integration checkout",
+      expectedHead: "exact integrated Git commit SHA",
+      argv: ["--test", "path/to/owner-approved.test.mjs"],
+      acknowledgeLocalCode: true,
+    },
+    note: "This is an example request, not an authorization or a command executed by the scheduler.",
+  };
+}
+
 export default async function projectCommand([action, id, extra, last]: string[]) {
   if (!action || action === "--help") return console.log(help);
   if (action === "workbuddy-models") {
@@ -99,9 +116,15 @@ export default async function projectCommand([action, id, extra, last]: string[]
   if (action === "goal-prepare") return show(prepareGoal(root, json(extra)));
   if (action === "goal-plan") return show(await planGoal(root, extra));
   const goal = hasGoalDraft(root);
-  if (goal && ["draft", "answer", "prepare", "start"].includes(action))
-    throw new Error("Goal draft must use goal-plan and confirm");
-  if (action === "draft") return show(startDraft(root, extra));
+  if (goal && ["prepare", "start"].includes(action)) throw new Error("Goal draft must use goal-plan and confirm");
+  if (action === "draft") {
+    if (goal) {
+      const status = goalStatus(root)!;
+      if (goalStarted(root) || status.entry !== extra) throw new Error("Use the original entry and project status");
+      return show(status);
+    }
+    return show(startDraft(root, extra));
+  }
   const draft = readDraft(root);
   const started = goal ? goalStarted(root) : existsSync(join(root, "project.db"));
   if (goal && !started && action === "status") return show(goalStatus(root));
@@ -110,7 +133,7 @@ export default async function projectCommand([action, id, extra, last]: string[]
     return show(
       withIntakeLock(root, () => {
         if (existsSync(join(root, "project.db"))) throw new Error("项目已启动");
-        return answerDraft(
+        const answered = answerDraft(
           root,
           readDraft(root)!,
           extra,
@@ -118,6 +141,7 @@ export default async function projectCommand([action, id, extra, last]: string[]
             .replace(/^\uFEFF/, "")
             .trim(),
         );
+        return hasGoalDraft(root) ? goalStatus(root) : answered;
       }),
     );
   }
@@ -135,6 +159,7 @@ export default async function projectCommand([action, id, extra, last]: string[]
     if (started) throw new Error("项目已启动，请查看 status");
     if (draft && action === "start") throw new Error("草稿须先 prepare，再用 confirm 确认方案");
     const goalPlan = goal ? goalProposal(root, extra) : undefined;
+    if (goal && !goalPlan) throw new Error("Current goal proposal requires its exact authorization and confirmation");
     const proposal = goalPlan ?? draftRevision(draft);
     if (action === "confirm" && (!proposal || proposal.revision !== extra))
       throw new Error("确认编号不匹配，请查看 status 中的当前方案");
@@ -188,7 +213,8 @@ export default async function projectCommand([action, id, extra, last]: string[]
     const state = project.state();
     if (action === "code-validate")
       return await (await import("./source-review-command.ts")).codeValidationCommand(project, root, extra, last, show);
-    if (action === "status") return show({ ...state, progress: summarize(state, root) });
+    if (action === "status")
+      return show({ ...state, progress: summarize(state, root), ownerAction: combinedValidationAction(id, state) });
     if (action === "progress") return show(summarize(state, root));
     if (action === "grant" || action === "input") {
       if (!state.config.entries.includes(extra)) throw new Error("该入口未授权");
@@ -262,6 +288,8 @@ export default async function projectCommand([action, id, extra, last]: string[]
         incidents: current.incidents.filter((item) => item.status !== "resolved"),
         queue: runner.queue(),
         schedulerBusy: !owned,
+        codeReviewGate: current.codeReviewGate,
+        ownerAction: combinedValidationAction(id, current),
       });
     }
     if (action === "export") {

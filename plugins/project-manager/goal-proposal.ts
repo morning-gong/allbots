@@ -8,7 +8,7 @@ import type { Job } from "../../protocol/job.ts";
 import type { Result } from "../../protocol/validate.ts";
 import { createWorker } from "../../worker/worker.ts";
 import { extractPayload } from "./handoff.ts";
-import { readDraft, withIntakeLock } from "./intake.ts";
+import { questionnaire, readDraft, withIntakeLock } from "./intake.ts";
 import { Project, type Config, type Route, type Task } from "./project.ts";
 import { recoverAttempt } from "./recovery.ts";
 import { capability, resolveRoutes } from "./run.ts";
@@ -32,6 +32,8 @@ type Candidate = { config: Config; approval: ApprovedPlanning };
 type Draft = {
   envelope: GoalEnvelope;
   authorization: string;
+  generation?: string;
+  questionnaireRevision?: string;
   state: "awaiting-authorization" | "claimed" | "unknown" | "failed" | "rejected" | "awaiting-confirmation";
   at?: string;
   candidate?: Candidate;
@@ -40,6 +42,13 @@ type Draft = {
 };
 const file = (root: string) => join(root, "goal-intake.json");
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+// Legacy standalone authorizations are still valid; new generations never resurrect an earlier hash.
+const authorizationFor = (d: Pick<Draft, "envelope" | "generation" | "questionnaireRevision">) =>
+  d.generation ? digest([d.envelope, d.questionnaireRevision ?? null, d.generation]) : digest(d.envelope);
+function bindingCurrent(root: string, d: Draft) {
+  const form = readDraft(root);
+  return form ? questionnaire(form).revision === d.questionnaireRevision : d.questionnaireRevision === undefined;
+}
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const words = (v: unknown): v is string => typeof v === "string" && !!v.trim();
 const positive = (v: unknown, max = Number.MAX_SAFE_INTEGER): v is number =>
@@ -290,10 +299,15 @@ function save(root: string, draft: Draft) {
   writeFileSync(tmp, JSON.stringify(draft), { mode: 0o600, flag: "wx" });
   renameSync(tmp, file(root));
 }
-function view(d: Draft) {
+function view(d: Draft, root: string) {
+  const stale = !bindingCurrent(root, d);
+  const manual = readDraft(root);
   return {
-    status: d.state,
+    status: stale ? "stale-authorization" : d.state,
     authorization: d.authorization,
+    authorizationConsumed: d.state !== "awaiting-authorization",
+    questionnaireRevision: d.questionnaireRevision,
+    ...(manual && { questionnaire: questionnaire(manual) }),
     entry: d.envelope.entry,
     manager: d.envelope.manager,
     caps: capsOf(d.envelope),
@@ -301,7 +315,8 @@ function view(d: Draft) {
     goal: d.envelope.goal,
     acceptance: d.envelope.acceptance,
     routes: d.envelope.routes.map(({ id, app, model, use, pool }) => ({ id, app, model, use, pool })),
-    ...(d.state === "awaiting-confirmation" && d.candidate
+    ...(d.result && { planningUsage: d.result.usage ?? "unknown" }),
+    ...(!stale && d.state === "awaiting-confirmation" && d.candidate
       ? {
           revision: d.candidate.approval.revision,
           config: d.candidate.config,
@@ -309,38 +324,69 @@ function view(d: Draft) {
           planningUsage: d.candidate.approval.result.usage ?? "unknown",
         }
       : {}),
-    error: d.error,
+    error: stale
+      ? d.state === "awaiting-authorization"
+        ? "Questionnaire changed. Prepare a new envelope and authorize its new hash."
+        : "Questionnaire changed after planning was authorized. The old proposal is invalid; the consumed planning record remains. Use a new project ID for a separately authorized plan."
+      : d.error,
   };
 }
 export function goalStatus(root: string) {
   const d = read(root);
-  return d && view(d);
+  return d && view(d, root);
 }
 export function prepareGoal(root: string, value: unknown) {
-  const e = validateEnvelope(value);
-  const cfg = configOf(e, []);
-  resolveRoutes(cfg);
-  e.routes = cfg.routes;
-  validateEnvelope(e);
-  const authorization = digest(e);
-  if (!existsSync(root)) privateDirectory(root);
+  // A standalone owner envelope is still supported. A four-question project owns the entry, goal
+  // and acceptance verbatim, and the structured envelope only supplies explicit owner-approved limits.
+  if (!existsSync(root)) {
+    validateEnvelope(value);
+    privateDirectory(root);
+  }
   return withIntakeLock(root, () => {
-    requireThat(!existsSync(join(root, "project.db")) && !readDraft(root), "Project or manual draft already exists");
+    requireThat(!existsSync(join(root, "project.db")), "Project already started");
+    const manual = readDraft(root);
+    const form = manual && questionnaire(manual);
+    let raw = value;
+    if (form) {
+      requireThat(form.pending.length === 0, "Complete all four questionnaire answers first");
+      requireThat(object(value), "Owner envelope must be an object");
+      const exact = { entry: form.entry, goal: form.answers.goal, acceptance: form.answers.acceptance };
+      for (const [key, answer] of Object.entries(exact))
+        requireThat(
+          !Object.hasOwn(value, key) || value[key] === answer,
+          "Owner envelope field disagrees with the current questionnaire: " + key,
+        );
+      raw = { ...value, ...exact, inputs: value.inputs ?? "" };
+    }
+    const e = validateEnvelope(raw);
+    const cfg = configOf(e, []);
+    resolveRoutes(cfg);
+    e.routes = cfg.routes;
+    validateEnvelope(e);
     const prior = read(root);
-    if (prior?.authorization === authorization) return view(prior);
+    const binding = form?.revision;
+    if (prior && prior.questionnaireRevision === binding && digest(prior.envelope) === digest(e))
+      return view(prior, root);
     requireThat(
       !prior || prior.state === "awaiting-authorization",
       "A planning authorization was already consumed; use a new project ID",
     );
-    const d: Draft = { envelope: e, authorization, state: "awaiting-authorization" };
+    const d: Draft = {
+      envelope: e,
+      authorization: "",
+      generation: randomUUID(),
+      questionnaireRevision: binding,
+      state: "awaiting-authorization",
+    };
+    d.authorization = authorizationFor(d);
     save(root, d);
-    return view(d);
+    return view(d, root);
   });
 }
 function verified(root: string, authorization: string) {
   const d = read(root);
   requireThat(
-    d && d.authorization === authorization && digest(d.envelope) === authorization,
+    d && d.authorization === authorization && authorizationFor(d) === authorization,
     "Goal authorization hash mismatch",
   );
   return d;
@@ -384,10 +430,11 @@ function finish(root: string, authorization: string, result: Result, value: unkn
 export function goalProposal(root: string, revision?: string) {
   const d = read(root);
   if (!d || d.state !== "awaiting-confirmation" || !d.candidate) return;
+  requireThat(bindingCurrent(root, d), "Questionnaire changed; old goal proposal cannot be confirmed");
   const { config, approval } = d.candidate;
   const { revision: saved, ...receipt } = approval;
   requireThat(
-    d.authorization === digest(d.envelope) && saved === digest([d.authorization, config, receipt]),
+    d.authorization === authorizationFor(d) && saved === digest([d.authorization, config, receipt]),
     "Stored goal proposal hash mismatch",
   );
   requireThat(revision === undefined || revision === saved, "Goal proposal revision mismatch");
@@ -404,6 +451,10 @@ export async function planGoal(root: string, authorization: string) {
   const claim = withIntakeLock(root, () => {
     requireThat(!existsSync(join(root, "project.db")), "Project already started");
     const d = verified(root, authorization);
+    requireThat(
+      bindingCurrent(root, d) || d.state === "claimed" || d.state === "unknown",
+      "Questionnaire changed; prepare a current goal authorization",
+    );
     if (d.state !== "awaiting-authorization") return { d, fresh: false };
     const next: Draft = { ...d, state: "claimed", at: new Date().toISOString() };
     save(root, next);
@@ -417,14 +468,16 @@ export async function planGoal(root: string, authorization: string) {
     // A later caller can prove completion from the durable output, but can never launch another planner.
     if (d.state === "claimed" || d.state === "unknown") {
       const receipt = await recoverAttempt(join(runs, "1-1"), { task: "@plan", route, input: "{}" }, extractPayload);
-      if (receipt) return view(finish(root, authorization, receipt.result, receipt.payload));
-      return { ...view(d), status: "unknown", error: "No authoritative planning receipt yet; do not replay" };
+      if (receipt) return view(finish(root, authorization, receipt.result, receipt.payload), root);
+      return bindingCurrent(root, d)
+        ? { ...view(d, root), status: "unknown", error: "No authoritative planning receipt yet; do not replay" }
+        : view(d, root);
     }
-    return view(d);
+    return view(d, root);
   }
   try {
     const available = await capability(route);
-    if (!available.available) return view(finish(root, authorization, { outcome: "failed" }, undefined));
+    if (!available.available) return view(finish(root, authorization, { outcome: "failed" }, undefined), root);
     const cwd = join(area, "workspace");
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
     const job: Job = {
@@ -480,8 +533,8 @@ export async function planGoal(root: string, authorization: string) {
       if (!settled) await setTimeout(120);
     }
     if (!settled) finish(root, authorization, { outcome: "failed" }, undefined, true);
-    return view(verified(root, authorization));
+    return view(verified(root, authorization), root);
   } catch {
-    return view(finish(root, authorization, { outcome: "failed" }, undefined, true));
+    return view(finish(root, authorization, { outcome: "failed" }, undefined, true), root);
   }
 }
