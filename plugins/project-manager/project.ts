@@ -193,7 +193,7 @@ export type Attempt = {
   codeReviewBinding?: string;
   launch?: "unconfirmed" | "started" | "not-started";
   routing?: RoutingRecord;
-  /** Explicit offline test dispatch only; normal ticks never authorize probes marked as fixtures. */
+  /** Explicit offline test dispatch/evaluation only; normal ticks never authorize probes marked as fixtures. */
   routingFixture?: true;
   /** Conservative per-attempt token reservation for incomplete accounting. */
   tokenReservation?: number;
@@ -528,7 +528,7 @@ function appendTask(s: State, task: Task, routeId: string, reason: string) {
   delete s.codeValidation;
   s.status = "working";
 }
-function autoIdeaBudgetFits(s: State, task: Task, routeId: string) {
+function autoIdeaBudgetFits(s: State, task: Task, routeId: string, options: RoutingOptions = {}) {
   const selected = route(s, routeId),
     pool = tally(s)[selected.pool];
   const committed = s.tasks
@@ -536,11 +536,71 @@ function autoIdeaBudgetFits(s: State, task: Task, routeId: string) {
     .reduce((sum, t) => sum + Math.max(0, (t.maxCalls ?? 2) - usedCalls(s, t)), 0);
   const review = s.config.finalReview && route(s, roleRoute(s, FINAL)).pool === selected.pool ? 1 : 0;
   const total = committed + (task.maxCalls ?? 2) + review;
-  return (
+  const baseFits =
     pool.spent + pool.reserved + total <= pool.limit &&
     (!pool.tokenBudget ||
-      pool.tokenBudget.spent + pool.tokenBudget.reserved + total * pool.tokenBudget.reserve <= pool.tokenBudget.limit)
-  );
+      pool.tokenBudget.spent + pool.tokenBudget.reserved + total * pool.tokenBudget.reserve <= pool.tokenBudget.limit);
+  if (!baseFits || !s.config.modelRouting) return baseFits;
+
+  // Check the actual next producer on an isolated, prospective graph. Appending a task invalidates
+  // prior final acceptance/review, so reserve a fresh review without touching the real graph.
+  const prospective: State = {
+    ...s,
+    config: { ...s.config, tasks: [...s.config.tasks, task] },
+    tasks: [
+      ...s.tasks,
+      {
+        ...task,
+        version: 1,
+        priority: 0,
+        route: routeId,
+        versions: [{ version: 1, goal: task.goal, outputs: task.outputs }],
+      },
+    ],
+    status: "working",
+    review: undefined,
+  };
+  const decision = routingDecision(prospective, task.id, options);
+  const candidate = decision.candidates.find((c) => c.eligible && c.routeId === decision.selectedRouteId);
+  if (
+    decision.status !== "recommended" ||
+    !candidate?.budget ||
+    !s.config.dynamicIntent?.autoAdd?.routes.includes(candidate.routeId)
+  )
+    return false;
+
+  // The route chosen by the real router may belong to a different pool than the proposal. Keep
+  // the existing assigned/pending commitments there too, not just the proposal's pool.
+  const existing = s.tasks.flatMap((t) => {
+    if (t.cancelled || t.accepted) return [];
+    const ids = [
+      ...new Set([t.route, t.pendingRoute?.version === t.version ? t.pendingRoute.route : undefined]),
+    ].filter((id): id is string => !!id && route(s, id).pool === candidate.pool);
+    return ids.length ? [{ task: t, ids, calls: Math.max(0, (t.maxCalls ?? 2) - usedCalls(s, t)) }] : [];
+  });
+  const newCalls = task.maxCalls ?? 2;
+  const neededCalls = existing.reduce((sum, t) => sum + t.calls, newCalls);
+  if (!Number.isSafeInteger(neededCalls) || neededCalls > candidate.budget.poolRemaining) return false;
+  const tokens = candidate.budget.tokens;
+  if (!tokens) return true;
+  const reserve = tally(s)[candidate.pool].tokenBudget!.reserve;
+  // Use the new attempt's actual conservative prediction (including the route's current prior/measurements),
+  // not merely the configured base reserve. Retain the base and any known larger predictions for old work.
+  const neededTokens = existing.reduce((sum, entry) => {
+    const previous = entry.task.routing?.version === entry.task.version ? entry.task.routing.candidates : [];
+    const committed = Math.max(
+      reserve,
+      ...entry.ids.map((id) =>
+        Math.max(
+          id === candidate.routeId && !codingTask(s.config, entry.task.id) ? tokens.nextReservation : 0,
+          s.config.modelRouting?.priors?.[id]?.tokens ?? 0,
+          previous.find((c) => c.routeId === id)?.budget?.tokens?.nextReservation ?? 0,
+        ),
+      ),
+    );
+    return sum + entry.calls * Math.ceil(committed);
+  }, newCalls * tokens.nextReservation);
+  return Number.isSafeInteger(neededTokens) && neededTokens <= tokens.remaining;
 }
 
 function tally(s: State) {
@@ -1951,7 +2011,7 @@ export class Project {
   private finalVersion(s: State) {
     return s.tasks.reduce((n, t) => n + t.version, 0);
   }
-  private claimIdea(s: State): Attempt | undefined {
+  private claimIdea(s: State, options: RoutingOptions): Attempt | undefined {
     if (s.status === "planning" || controlActive(s)) return;
     let stale = false;
     for (const item of s.ideas ?? []) {
@@ -1986,6 +2046,8 @@ export class Project {
         outputs: [],
         status: "reserved",
         at: new Date().toISOString(),
+        // A manager can assess offline fixtures only when the trusted test claim explicitly opted in.
+        ...(s.config.modelRouting && options.allowOfflineFixture === true && { routingFixture: true as const }),
         dependencyVersions: {},
         goal: s.config.goal,
         input: JSON.stringify({
@@ -2052,7 +2114,7 @@ export class Project {
           approve(s, latest);
         }
       }
-      const idea = this.claimIdea(s);
+      const idea = this.claimIdea(s, options);
       if (idea) return idea;
       let id: string | undefined;
       let task: Work | undefined;
@@ -2793,7 +2855,7 @@ export class Project {
         if (
           advice.action === "add" &&
           proposal.autoAddEligible &&
-          autoIdeaBudgetFits(s, advice.newTask, advice.route)
+          autoIdeaBudgetFits(s, advice.newTask, advice.route, a.routingFixture ? { allowOfflineFixture: true } : {})
         ) {
           appendTask(s, advice.newTask, advice.route, "Owner policy authorized independent dynamic idea " + item.key);
           item.automatic = { task: advice.newTask.id, calls: advice.newTask.maxCalls ?? 2 };
@@ -2803,6 +2865,8 @@ export class Project {
           return;
         }
         item.status = "awaiting-decision";
+        if (advice.action === "add" && proposal.autoAddEligible && s.config.modelRouting)
+          item.detail = "Automatic addition requires current verified route and budget proof; owner decision required.";
         const options =
           advice.action === "conflict"
             ? advice.options.map((o) => ({ id: o.id, quality: o.reason, calls: 1 }))

@@ -5,11 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { DynamicIntentPolicy, IdeaAdvice, UserIdeaRequest } from "../plugins/project-manager/dynamic-intent.ts";
+import type { ModelRoutingPolicy } from "../plugins/project-manager/model-routing.ts";
 import {
   Project,
   type Attempt,
   type Config,
   type IdeaRecord,
+  type RoutingOptions,
   type Source,
   type Task,
 } from "../plugins/project-manager/project.ts";
@@ -56,6 +58,31 @@ const autoPolicy: DynamicIntentPolicy = {
   maxIdeas: 10,
   autoAdd: { routes: ["exec"], maxNewTasks: 1, maxCallsPerTask: 1, maxTotalCalls: 1 },
 };
+const routingPolicy: ModelRoutingPolicy = {
+  enabled: true,
+  allowedRoutes: ["exec"],
+  quality: { minAcceptedRate: 0.8, minSamples: 1, allowOwnerPrior: true },
+  weights: { delayPerSecond: 1, tokensPer1000: 1, calls: 1 },
+  priors: { exec: { acceptedRate: 0.95, latencyMs: 1000, tokens: 1500 } },
+};
+const offline = { allowOfflineFixture: true as const };
+function offlineCapabilities(p: Project, ids?: string[]) {
+  const registered = p
+    .state()
+    .config.routes.filter((r) => r.id !== p.state().config.manager && (!ids || ids.includes(r.id)));
+  p.registerRoutingCapabilities(
+    owner("fixture-capabilities"),
+    registered.map((route) => ({
+      route,
+      provenance: "offline-fixture",
+      available: true,
+      cash: "subscription",
+      defaultIdentity: route.app,
+      exactModel: route.model,
+      exactEffort: route.effort,
+    })),
+  );
+}
 const config = (overrides: Partial<Config> = {}): Config => ({
   goal: "Deliver independent task notes and a dependent report",
   inputs: "",
@@ -90,7 +117,7 @@ function fixture(overrides: Partial<Config> = {}) {
     project.receive(
       plan.run,
       { outcome: "done" },
-      { tasks: c.tasks.map((t) => ({ id: t.id, route: "exec", reason: "manual fixture route" })) },
+      { tasks: c.tasks.map((t) => ({ id: t.id, route: t.allowedRoutes![0], reason: "manual fixture route" })) },
       "started",
     );
   }
@@ -117,8 +144,8 @@ function withProject(run: (f: ReturnType<typeof fixture>) => void, overrides: Pa
     f.close();
   }
 }
-function claim(p: Project, expected: string): Attempt {
-  const a = p.claim();
+function claim(p: Project, expected: string, options?: RoutingOptions): Attempt {
+  const a = p.claim(options);
   assert.ok(a, "Expected claim for " + expected);
   assert.equal(a.task, expected);
   return a;
@@ -142,8 +169,8 @@ function submit(p: Project, req: UserIdeaRequest) {
   assert.equal(idea(p, result.key).request.id, req.id);
   return result.key;
 }
-function advise(p: Project, key: string, advice: IdeaAdvice): IdeaRecord {
-  const a = claim(p, key);
+function advise(p: Project, key: string, advice: IdeaAdvice, options?: RoutingOptions): IdeaRecord {
+  const a = claim(p, key, options);
   assert.equal(a.route.id, p.state().config.manager);
   assert.deepEqual(a.outputs, []);
   p.receive(a.run, { outcome: "done" }, advice, "started");
@@ -543,4 +570,84 @@ test("a complete-config-ineligible auto-add settles its authentic manager receip
       pools: { m: 12, e: 300 },
     },
   );
+});
+
+test("model-routed automatic addition needs a current qualified capability and sufficient predicted reservation", () => {
+  const cases: { policy: ModelRoutingPolicy; tokens: number; caps: boolean; explicit: boolean; expected: string }[] = [
+    { policy: routingPolicy, tokens: 15000, caps: false, explicit: true, expected: "awaiting-decision" },
+    { policy: routingPolicy, tokens: 15000, caps: true, explicit: false, expected: "awaiting-decision" },
+    {
+      policy: { ...routingPolicy, priors: undefined },
+      tokens: 15000,
+      caps: true,
+      explicit: true,
+      expected: "awaiting-decision",
+    },
+    { policy: routingPolicy, tokens: 1000, caps: true, explicit: true, expected: "awaiting-decision" },
+    { policy: routingPolicy, tokens: 15000, caps: true, explicit: true, expected: "applied" },
+  ];
+  for (const c of cases)
+    withProject(
+      ({ project: p }) => {
+        if (c.caps) offlineCapabilities(p);
+        const key = submit(p, request("routed-auto-add"));
+        const item = advise(p, key, addition("new-one"), c.explicit ? offline : undefined);
+        assert.equal(item.status, c.expected, JSON.stringify(c));
+        assert.equal(
+          p.state().tasks.some((t) => t.id === "new-one"),
+          c.expected === "applied",
+        );
+        if (c.expected === "awaiting-decision")
+          assert.equal(p.state().approvals.find((a) => a.task === key && !a.decision)?.kind, "idea");
+        assert.equal(p.state().budget.e.spent, 0);
+      },
+      {
+        dynamicIntent: autoPolicy,
+        modelRouting: c.policy,
+        tokenBudgets: { e: { limit: c.tokens, reserve: 100 } },
+      },
+    );
+});
+
+test("automatic addition checks the actual alternate pool and preserves its existing commitments", () => {
+  const alternate = { id: "alternate", app: "Offline alternate", use: "antigravity", pool: "other" };
+  const dynamicIntent: DynamicIntentPolicy = {
+    ...autoPolicy,
+    autoAdd: { ...autoPolicy.autoAdd!, routes: ["exec", "alternate"] },
+  };
+  const modelRouting: ModelRoutingPolicy = {
+    ...routingPolicy,
+    allowedRoutes: ["exec", "alternate"],
+    priors: { ...routingPolicy.priors, alternate: { acceptedRate: 0.95, latencyMs: 100, tokens: 500 } },
+  };
+  const newTask = { ...task("new-one"), allowedRoutes: ["exec", "alternate"], maxCalls: 1 };
+  const advice: IdeaAdvice = { action: "add", route: "exec", report: "Use an owner-permitted producer", newTask };
+  for (const hasCommitment of [true, false]) {
+    withProject(
+      ({ project: p }) => {
+        offlineCapabilities(p, ["alternate"]); // The proposed route has no current capability report.
+        const key = submit(p, request("alternate-add"));
+        const item = advise(p, key, advice, offline);
+        assert.equal(item.status, hasCommitment ? "awaiting-decision" : "applied");
+        assert.equal(
+          p.state().tasks.some((t) => t.id === "new-one"),
+          !hasCommitment,
+        );
+        assert.equal(p.state().budget.other.tokenBudget?.limit, 1200);
+        if (!hasCommitment) {
+          const claimed = claim(p, "new-one", offline);
+          assert.equal(claimed.route.id, "alternate");
+          assert.equal(claimed.tokenReservation, 500);
+        }
+      },
+      {
+        dynamicIntent,
+        modelRouting,
+        routes: [...config().routes, alternate],
+        pools: { m: 12, e: 20, other: 5 },
+        tasks: hasCommitment ? [{ ...task("a"), allowedRoutes: ["alternate"] }] : [task("a")],
+        tokenBudgets: { e: { limit: 15000, reserve: 100 }, other: { limit: 1200, reserve: 100 } },
+      },
+    );
+  }
 });
