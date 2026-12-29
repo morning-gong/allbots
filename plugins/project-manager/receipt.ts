@@ -89,6 +89,12 @@ function receiptKind(attempt: ReceiptAttempt, value: unknown): "done" | "blocked
     return body.retry === false || (body.retry === true && words(body.change)) ? "done" : undefined;
   }
   if (task.startsWith("@ask:")) return words(body.report) ? "done" : undefined;
+  if (task.startsWith("@idea:"))
+    return words(body.report) &&
+      typeof body.action === "string" &&
+      ["none", "add", "revise", "conflict"].includes(body.action)
+      ? "done"
+      : undefined;
   if (task.startsWith("@")) return;
   if (body.blocked === true) {
     if (

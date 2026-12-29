@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type Project, type Source } from "./project.ts";
 import { progressText, summarize } from "./summary.ts";
+import { isIdeaApproval } from "./attention.ts";
 
 type Header = { name: string; value: string };
 type Part = { mimeType?: string; filename?: string; body?: { data?: string }; parts?: Part[]; headers?: Header[] };
@@ -43,7 +44,9 @@ function plain(part?: Part): string {
   if (!part || part.filename) return "";
   if (part.mimeType === "text/plain" && part.body?.data) {
     const text = Buffer.from(part.body.data, "base64url").toString("utf8").replace(/\r\n/g, "\n");
-    const quote = text.search(/^(?:\s*>|On .+ wrote:\s*$|.+写道[：:]\s*$|-----Original Message-----)/im);
+    const quote = text.search(
+      /^(?:\s*>|On .+ wrote:\s*$|.+写道[：:]\s*$|-----Original Message-----|-{2,}\s*Forwarded message\s*-{2,}|Begin forwarded message:\s*$)/im,
+    );
     return (quote < 0 ? text : text.slice(0, quote)).trim();
   }
   if (!part.mimeType?.startsWith("multipart/")) return "";
@@ -65,10 +68,54 @@ export function incoming(mail: Mail, binding: Pick<Binding, "owner" | "subject" 
   return plain(mail.payload) || undefined;
 }
 
+const ideaCommand = /^(?:idea-decision|idea|suggest)(?:\s|[:：]|$)/i;
+function ideaSource(source: Source): Source {
+  // The authenticated Gmail message ID is the durable idempotency key, not text supplied inside a reply.
+  return /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,119}$/.test(source.id)
+    ? source
+    : { ...source, id: "gmail-" + digest(source.id) };
+}
+
 export function applyMessage(project: Project, source: Source, text: string) {
   if (/^(状态|进度|status)[？?]?$/i.test(text)) return { status: true };
+  const decision = /^idea-decision[ \t]+(@idea:[1-9]\d{0,15})[ \t]+([a-f0-9]{64})[ \t]+([a-z0-9][a-z0-9-]{0,79})$/.exec(
+    text,
+  );
+  if (decision) {
+    const item = project.ideaDecision(ideaSource(source), decision[1], decision[2], decision[3]);
+    return { text: `意图 ${item.key} 的决定已登记。回复「状态」查看当前结果。`, key: item.key };
+  }
+  const suggestion = /^suggest[ \t]+([a-z][a-z0-9-]{0,47})[ \t]+([1-9]\d{0,15})[ \t]+([\s\S]+)$/.exec(text);
+  const managerIdea = /^idea[ \t]+([\s\S]+)$/.exec(text);
+  if (suggestion || managerIdea) {
+    const auth = ideaSource(source);
+    const ideaText = (suggestion ? suggestion[3] : managerIdea![1]).trim();
+    if (!ideaText) throw new Error("意图或建议内容不能为空");
+    const item = project.idea(
+      auth,
+      suggestion
+        ? {
+            id: auth.id,
+            mode: "suggestion",
+            targetTask: suggestion[1],
+            baseVersion: Number(suggestion[2]),
+            text: ideaText,
+          }
+        : { id: auth.id, mode: "manager", text: ideaText },
+    );
+    return {
+      text: suggestion
+        ? `建议 ${item.key} 已记录。读取取决于原版本的安全检查点，不保证原模型即时读取或接受；不会直接改变任务要求。`
+        : `意图 ${item.key} 已登记，经理将按项目预算分析。新的修订或冲突方案须用对应哈希确认。`,
+      key: item.key,
+    };
+  }
+  if (ideaCommand.test(text))
+    throw new Error("请使用 idea <内容>、suggest <任务> <版本> <内容> 或状态中的完整 idea-decision 口令");
   const approval = /^审批\s+(\d+)\s+([a-z0-9-]+)$/i.exec(text);
   if (approval) {
+    if (project.state().approvals.some((a) => a.id === Number(approval[1]) && isIdeaApproval(a)))
+      throw new Error("这项意图需要状态中的完整 idea-decision 哈希口令，不接受通用审批");
     project.decide(source, Number(approval[1]), approval[2]);
     return { text: `审批 #${approval[1]} 已登记：${approval[2]}。` };
   }
@@ -175,6 +222,24 @@ export function fingerprintOf(summary: ReturnType<typeof summarize>) {
       ]),
       summary.approvals.map((a) => [a.id, a.recommendation, a.options.map((o) => [o.id, o.calls, o.tokens])]),
       summary.nextActions.map((a) => a.kind),
+      summary.ideas.map((idea) => [
+        idea.key,
+        idea.status,
+        idea.targetTask,
+        idea.baseVersion,
+        idea.targetRun,
+        idea.attempt,
+        idea.proposalSha256,
+        idea.action,
+        idea.affected,
+        idea.holds,
+        idea.related,
+        idea.decision,
+        idea.automatic,
+        idea.availability,
+        idea.eligibleRun,
+        idea.options.map((option) => option.id),
+      ]),
     ]),
   );
 }
@@ -207,7 +272,8 @@ export async function syncGmail(root: string, id: string, project: Project, gmai
         state,
         "welcome",
         `这是项目经理的 Gmail 会话。\n回复「状态」查看进度，回复「问 你的问题」让经理答复。\n` +
-          `审批请复制进度邮件中的对应回复。修改任务请从电脑填写，或使用说明里的带版本邮件格式。\n\n${progressText(summarize(view, root))}`,
+          `idea <内容> 提交经理分析，suggest <任务> <版本> <内容> 记录版本化建议。意图决定只复制进度中的完整 idea-decision 口令。\n` +
+          `其他审批请复制进度邮件中的对应回复。修改任务请从电脑填写，或使用说明里的带版本邮件格式。\n\n${progressText(summarize(view, root))}`,
       );
       save(root, state);
     }
@@ -217,12 +283,20 @@ export async function syncGmail(root: string, id: string, project: Project, gmai
         (await gmail.request<{ messages?: Mail[] }>(`threads/${encodeURIComponent(state.thread)}?format=minimal`))
           .messages ?? [];
       const unseen = items
-        .filter((item) => !state.seen.includes(item.id) && item.labelIds?.includes("SENT"))
+        .filter(
+          (item) =>
+            typeof item.id === "string" &&
+            item.id.length > 0 &&
+            !state.seen.includes(item.id) &&
+            item.labelIds?.includes("SENT"),
+        )
         .slice(0, 4);
       const details = await Promise.all(
         unseen.map((item) => gmail.request<Mail>(`messages/${encodeURIComponent(item.id)}?format=full`)),
       );
-      for (const mail of details) {
+      for (const [i, mail] of details.entries()) {
+        // A replayed or mismatched full message cannot borrow an authenticated thread listing's ID.
+        if (mail.id !== unseen[i].id) continue;
         const text = incoming(mail, state);
         if (text) {
           try {
@@ -233,7 +307,13 @@ export async function syncGmail(root: string, id: string, project: Project, gmai
               response.status ? progressText(summarize(project.state(), root)) : response.text!,
             );
           } catch (e) {
-            enqueue(state, "reply/" + mail.id, `这封消息需要处理：${(e as Error).message.slice(0, 400)}`);
+            enqueue(
+              state,
+              "reply/" + mail.id,
+              ideaCommand.test(text)
+                ? "这封意图消息未生效。请回复「状态」，核对任务当前版本、方案完整哈希和可选口令，再重新提交。"
+                : `这封消息需要处理：${(e as Error).message.slice(0, 400)}`,
+            );
           }
         }
         state.seen.push(mail.id);

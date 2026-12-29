@@ -1,10 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import type { Project } from "./project.ts";
-import { nextProjectActions } from "./attention.ts";
+import { isIdeaApproval, nextProjectActions, pendingIdeaGate, projectIdeaProgress } from "./attention.ts";
 
 type Snapshot = Pick<ReturnType<Project["state"]>, "status" | "attempts" | "approvals"> &
-  Partial<Pick<ReturnType<Project["state"]>, "config" | "tasks" | "codeValidation">>;
+  Partial<Pick<ReturnType<Project["state"]>, "config" | "tasks" | "codeValidation" | "ideas">>;
 
 // The @ask key includes an entry/source identifier, which may be a private message identifier.
 // The run and approval IDs remain unambiguous handles for the local operator.
@@ -12,10 +12,14 @@ const taskName = (task: string) => (task.startsWith("@ask:") ? "@ask" : task);
 
 // This is a projection of the persisted snapshot, not an event log or proof of live execution.
 export function projectTimeline(state: Snapshot) {
+  const ideas = projectIdeaProgress(state);
+  const ideaGate = pendingIdeaGate(ideas);
   return {
     view: "persisted-attempts",
     status: state.status,
     nextActions: nextProjectActions(state),
+    ideas,
+    ...(ideaGate && { ideaGate }),
     attempts: [...state.attempts]
       .sort((a, b) => a.run - b.run)
       .map((a) => ({
@@ -37,7 +41,7 @@ export function projectTimeline(state: Snapshot) {
               : undefined,
       })),
     approvals: state.approvals
-      .filter((a) => !a.decision)
+      .filter((a) => !a.decision && !isIdeaApproval(a))
       .map((a) => ({
         id: a.id,
         task: taskName(a.task),

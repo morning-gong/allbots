@@ -365,3 +365,201 @@ test("index exposes only current proven logical descriptors for authorized targe
     await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
+
+test("own suggestion reads are exact, scoped, read-only and require a fresh request id to see later advice", async () => {
+  const f = fixture();
+  const observed: { task: string; run: number; version: number; route: string }[] = [];
+  const first = {
+    id: "owner-note-1",
+    targetTask: "reader",
+    version: 1,
+    mode: "suggestion" as const,
+    submittedAt: "2026-12-29T17:00:00.000Z",
+    text: "Keep the exact line.\n不要改写。",
+  };
+  let entries = [{ ...first, privateActor: "private owner route", sourceEntry: "private ingress" }];
+  const service = createMemoryAccess(f.root, {
+    ...f.callbacks,
+    readSuggestions: (scope) => {
+      observed.push(scope);
+      if (scope.task === "summary") return [];
+      return entries;
+    },
+  });
+  try {
+    const url = await service.ready(),
+      token = service.grant(f.state.attempts[1])!.token,
+      other = service.grant(f.state.attempts[2])!.token;
+    const firstRead = await post(url, token, { id: "own", kind: "suggestions" });
+    assert.equal(firstRead.status, 200);
+    assert.deepEqual(firstRead.value.data, [first]);
+    assert.deepEqual(observed, [
+      { task: "reader", run: 2, version: 1, route: "route-r" },
+      { task: "reader", run: 2, version: 1, route: "route-r" },
+    ]);
+    assert.deepEqual((await post(url, token, { id: "own", kind: "suggestions" })).value, firstRead.value);
+    assert.equal((await post(url, token, { id: "other-task", kind: "suggestions", targetTask: "writer" })).status, 400);
+    assert.deepEqual((await post(url, other, { id: "own-other", kind: "suggestions" })).value.data, []);
+    assert.equal(
+      (await post(url, token, request("named-source", { kind: "source", name: "@source/run-1/change-1" }))).status,
+      403,
+    );
+    entries.push({
+      ...first,
+      id: "owner-note-2",
+      text: "New suggestion",
+      privateActor: "hidden",
+      sourceEntry: "hidden",
+    });
+    assert.equal((await post(url, token, { id: "own", kind: "suggestions" })).status, 409);
+    const fresh = await post(url, token, { id: "refresh", kind: "suggestions" });
+    assert.equal(fresh.status, 200);
+    assert.equal((fresh.value.data as unknown as unknown[]).length, 2);
+    entries = [
+      {
+        ...first,
+        targetTask: "writer",
+        text: "Other task private text",
+        privateActor: "hidden",
+        sourceEntry: "hidden",
+      },
+    ];
+    assert.equal((await post(url, token, { id: "wrong-scope", kind: "suggestions" })).status, 403);
+    entries = [{ ...first, version: 2, privateActor: "hidden", sourceEntry: "hidden" }];
+    assert.equal((await post(url, token, { id: "wrong-version", kind: "suggestions" })).status, 403);
+    entries = [{ ...first, text: "x".repeat(9000), privateActor: "hidden", sourceEntry: "hidden" }];
+    assert.equal((await post(url, token, { id: "oversize-suggestion", kind: "suggestions" })).status, 413);
+    const row = service.audit().find((a) => a.kind === "suggestions" && a.readerRun === 2 && a.state === "ok")!;
+    assert.deepEqual([row.targetTask, row.targetRun, row.targetVersion, row.targetName], ["reader", 2, 1, null]);
+    const audit = JSON.stringify(service.audit());
+    for (const sensitive of [first.text, first.id, "private owner route", "Other task private text", token])
+      assert.ok(!audit.includes(sensitive));
+  } finally {
+    await service.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test("suggestion reads fail closed if not configured or the active grant is revoked during the callback", async () => {
+  const f = fixture();
+  let release!: () => void, entered!: () => void;
+  const waiting = new Promise<void>((r) => {
+    release = r;
+  });
+  const seen = new Promise<void>((r) => {
+    entered = r;
+  });
+  let service = createMemoryAccess(f.root, f.callbacks);
+  try {
+    const url = await service.ready(),
+      token = service.grant(f.state.attempts[1])!.token;
+    const absent = await post(url, token, { id: "missing", kind: "suggestions" });
+    assert.equal(absent.status, 404);
+    assert.equal(absent.value.error, "unavailable");
+    await service.close();
+    service = createMemoryAccess(f.root, {
+      ...f.callbacks,
+      async readSuggestions(scope) {
+        entered();
+        await waiting;
+        return [
+          {
+            id: "owner-idea",
+            text: "Do not expose this after revoke",
+            targetTask: scope.task,
+            version: scope.version,
+            mode: "suggestion",
+            submittedAt: "2026-12-29T17:00:00.000Z",
+          },
+        ];
+      },
+    });
+    const current = await service.ready(),
+      newToken = service.grant(f.state.attempts[1])!.token;
+    const pending = post(current, newToken, { id: "revoked-suggestion", kind: "suggestions" });
+    await seen;
+    f.state.attempts[1].status = "unknown";
+    release();
+    const result = await pending;
+    assert.equal(result.status, 401);
+    assert.equal(result.value.data, undefined);
+    assert.ok(!JSON.stringify(service.audit()).includes("Do not expose this"));
+  } finally {
+    release();
+    await service.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test("same-scope supersede and dismissal during an asynchronous suggestion read never return obsolete advice", async () => {
+  const f = fixture();
+  const note = {
+    id: "idea-old",
+    targetTask: "reader",
+    version: 1,
+    mode: "suggestion" as const,
+    submittedAt: "2026-12-29T17:00:00.000Z",
+    text: "Old private owner idea",
+  };
+  const replacement = { ...note, id: "idea-replacement", text: "Current private owner idea" };
+  let current = [note];
+  let gate: { entered: () => void; wait: Promise<void> } | undefined;
+  let reads = 0,
+    failOnRead = -1;
+  const service = createMemoryAccess(f.root, {
+    ...f.callbacks,
+    async readSuggestions() {
+      if (++reads === failOnRead) throw new Error("Private transient callback failure");
+      const snapshot = structuredClone(current),
+        pending = gate;
+      gate = undefined;
+      if (pending) {
+        pending.entered();
+        await pending.wait;
+      }
+      return snapshot;
+    },
+  });
+  try {
+    const url = await service.ready(),
+      token = service.grant(f.state.attempts[1])!.token;
+    for (const [id, next] of [
+      ["supersede", [replacement]],
+      ["dismiss", []],
+    ] as const) {
+      let release!: () => void, entered!: () => void;
+      const wait = new Promise<void>((r) => {
+        release = r;
+      });
+      const seen = new Promise<void>((r) => {
+        entered = r;
+      });
+      gate = { entered, wait };
+      const pending = post(url, token, { id, kind: "suggestions" });
+      await seen;
+      current = [...next];
+      release();
+      const stale = await pending;
+      assert.equal(stale.status, 409);
+      assert.equal(stale.value.error, "stale-read");
+      assert.equal(stale.value.data, undefined);
+      assert.equal((await post(url, token, { id, kind: "suggestions" })).status, 409);
+      const fresh = await post(url, token, { id: id + "-fresh", kind: "suggestions" });
+      assert.equal(fresh.status, 200);
+      assert.deepEqual(fresh.value.data, next);
+      const old = service.audit().filter((a) => a.idHash === hash(id));
+      assert.equal(old.length, 1);
+      assert.equal(old[0].resultSha256, null);
+      assert.equal(old[0].state, "stale-read");
+    }
+    failOnRead = reads + 2;
+    const callbackError = await post(url, token, { id: "second-read-error", kind: "suggestions" });
+    assert.equal(callbackError.status, 409);
+    assert.equal(callbackError.value.data, undefined);
+    assert.ok(!JSON.stringify(callbackError.value).includes("Private transient"));
+    assert.ok(!JSON.stringify(service.audit()).includes(note.text));
+  } finally {
+    await service.close();
+    await rm(f.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
