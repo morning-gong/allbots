@@ -77,6 +77,8 @@ const show = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 async function refreshRouting(project: Project) {
   const state = project.state();
   const reports = await probeRoutingCapabilities(state.config);
+  if (JSON.stringify(project.state().config.modelRouting) !== JSON.stringify(state.config.modelRouting))
+    throw new Error("Owner routing policy changed during capability checks; refresh the current policy");
   project.registerRoutingCapabilities(
     { entry: state.config.entries[0], actor: localActor(), id: randomUUID() },
     reports,
@@ -352,19 +354,31 @@ export default async function projectCommand([action, id, extra, last]: string[]
     }
     if (action === "run") {
       if (extra !== undefined && extra !== "--watch" && extra !== "--tick") throw new Error(help);
-      const runner = scheduler(project, root);
+      let nextRoutingRefresh = 0,
+        lastRoutingPolicy = "";
+      const runner = scheduler(project, root, undefined, undefined, {
+        refreshCapabilities: async () => {
+          const current = project.state(),
+            policy = current.config.modelRouting;
+          const signature = JSON.stringify(policy);
+          if (signature !== lastRoutingPolicy) {
+            lastRoutingPolicy = signature ?? "";
+            nextRoutingRefresh = 0;
+          }
+          if (
+            !policy?.enabled ||
+            !current.tasks.some((t) => !t.accepted && !t.cancelled) ||
+            Date.now() < nextRoutingRefresh
+          )
+            return;
+          const age = policy.capabilityMaxAgeMs ?? 600000;
+          if (!project.routingCapabilitiesFresh(Date.now())) await refreshRouting(project);
+          nextRoutingRefresh = Date.now() + Math.max(1000, Math.floor(age / 2));
+        },
+      });
       let owned = false;
       try {
-        // When explicitly opted in, recheck the same locally registered routes with the existing no-inference
-        // capability probes. No fallback to an unverified model and no recurring probe faster than the TTL.
-        let nextRoutingRefresh = 0;
         do {
-          const currentConfig = project.state().config;
-          if (currentConfig.modelRouting?.enabled && Date.now() >= nextRoutingRefresh) {
-            const age = currentConfig.modelRouting.capabilityMaxAgeMs ?? 600000;
-            if (!project.routingCapabilitiesFresh(Date.now())) await refreshRouting(project);
-            nextRoutingRefresh = Date.now() + Math.max(1000, Math.floor(age / 2));
-          }
           owned = await runner.tick();
           const current = project.state();
           if (

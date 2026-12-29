@@ -195,6 +195,9 @@ function approvalDetail(a: ReturnType<typeof summarize>["approvals"][number]) {
       authorizedCeiling?: number;
       unknownAttempts?: number;
       unconfirmedAttempts?: number;
+      routeId?: string;
+      taskVersion?: number;
+      tokenReservation?: number;
     };
     const unit = ev.dimension === "tokens" ? "Token" : "次调用";
     const title = `${name}${ev.hardCeiling ? "已达原授权硬上限" : "预算不足"}（${unit}）`;
@@ -210,7 +213,11 @@ function approvalDetail(a: ReturnType<typeof summarize>["approvals"][number]) {
     const authority = ev.hardCeiling
       ? ` 原授权上限 ${ev.authorizedCeiling ?? "已达到"} ${unit}；不能通过本审批增加。需要新的明确授权，当前可暂停。`
       : " 可在此项目的现有授权范围内增加，或暂停。";
-    const note = amount + uncertainty + authority;
+    const routed =
+      ev.routeId && ev.taskVersion
+        ? ` 路由 ${ev.routeId} / v${ev.taskVersion}。${ev.tokenReservation !== undefined ? `下一次预计预留 ${ev.tokenReservation} Token。` : ""} 此审批只针对当前路由及版本，不会直接启动模型。`
+        : "";
+    const note = amount + uncertainty + authority + routed;
     return { title, note };
   }
   if (a.kind === "acceptance") {

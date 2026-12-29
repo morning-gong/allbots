@@ -317,7 +317,7 @@ export function scheduler(
   root: string,
   beforeReceipt?: (run: number) => void,
   now?: () => number,
-  routing?: { allowOfflineFixture?: true },
+  routing?: { allowOfflineFixture?: true; refreshCapabilities?: () => Promise<void> },
 ) {
   // SQLite releases this lock when the scheduler is killed. Inputs use project.db and remain writable during a tick.
   const lock = new DatabaseSync(join(root, "scheduler.db"));
@@ -431,6 +431,9 @@ export function scheduler(
         const worker = workerFor();
         project.recover(worker.entries().map((entry) => entry.run));
         await recoverOutput();
+        // Only the owner of the existing scheduler lock can refresh bound capability observations. Another
+        // invocation of project run must not race the same account probes or stale a routing approval.
+        await routing?.refreshCapabilities?.();
         await worker.tick();
         return true;
       } finally {

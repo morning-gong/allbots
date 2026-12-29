@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { routingCapabilitiesFromChecks } from "../plugins/project-manager/run.ts";
-import type { Config, Route } from "../plugins/project-manager/project.ts";
+import { routingCapabilitiesFromChecks, scheduler } from "../plugins/project-manager/run.ts";
+import { Project, type Config, type Route } from "../plugins/project-manager/project.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 test("only real probe properties are represented; model catalog, effort flags and billing are not inferred", () => {
   const route = (id: string, use: string, model?: string, effort?: string): Route => ({
@@ -61,4 +64,73 @@ test("only real probe properties are represented; model catalog, effort flags an
   assert.equal(by.unavailable.defaultIdentity, undefined);
   assert.equal(by.review, undefined);
   assert.deepEqual(routingCapabilitiesFromChecks({ ...config, modelRouting: undefined }, []), []);
+});
+
+test("two scheduler processes cannot concurrently refresh the same registered route observations", async () => {
+  const root = mkdtempSync(join(tmpdir(), "allbots-routing-refresh-"));
+  const a = new Project(root),
+    b = new Project(root);
+  const owner = { entry: "owner", actor: "offline owner", id: "start" };
+  a.create(
+    {
+      goal: "paused fixture",
+      inputs: "",
+      acceptance: "proof",
+      manager: "agent",
+      direct: true,
+      entries: ["owner"],
+      pools: { p: 2 },
+      routes: [
+        { id: "agent", app: "Offline fixture", use: "command", pool: "p", command: [process.execPath, "--version"] },
+      ],
+      tasks: [
+        {
+          id: "task",
+          goal: "Paused ordinary task",
+          input: "",
+          dependencies: [],
+          outputs: [{ name: "proof.txt", contains: ["proof"] }],
+        },
+      ],
+    },
+    owner,
+  );
+  a.control({ ...owner, id: "pause" }, "task", "pause");
+  let began!: () => void,
+    release!: () => void,
+    firstCalls = 0,
+    secondCalls = 0;
+  const entered = new Promise<void>((resolve) => (began = resolve)),
+    gate = new Promise<void>((resolve) => (release = resolve));
+  const one = scheduler(a, root, undefined, undefined, {
+      refreshCapabilities: async () => {
+        firstCalls++;
+        began();
+        await gate;
+      },
+    }),
+    two = scheduler(b, root, undefined, undefined, {
+      refreshCapabilities: async () => {
+        secondCalls++;
+      },
+    });
+  try {
+    const first = one.tick();
+    await entered;
+    try {
+      assert.equal(await two.tick(), false);
+      assert.equal(secondCalls, 0);
+    } finally {
+      release();
+    }
+    assert.equal(await first, true);
+    assert.equal(firstCalls, 1);
+    assert.equal(a.state().attempts.length, 0);
+  } finally {
+    one.close();
+    two.close();
+    a.close();
+    b.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
 });

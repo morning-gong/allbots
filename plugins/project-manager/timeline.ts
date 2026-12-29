@@ -69,6 +69,14 @@ export function projectTimeline(state: Snapshot) {
         id: a.id,
         task: taskName(a.task),
         kind: a.kind,
+        ...(a.routingBudget && {
+          routingBudget: {
+            route: a.routingBudget.routeId,
+            version: a.routingBudget.taskVersion,
+            tokenReservation: a.routingBudget.tokenReservation,
+            basisSha256: a.routingBudget.basisSha256,
+          },
+        }),
         options: a.options.map((o) => ({
           id: o.id,
           calls: o.calls,
