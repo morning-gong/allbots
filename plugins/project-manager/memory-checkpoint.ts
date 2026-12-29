@@ -108,7 +108,7 @@ export function checkpointHash(value: unknown): string {
 // Conservative recognizable-secret filters, not a general PII detector or a sandbox. Allow real
 // hexadecimal digests used as evidence, but never an opaque 43-character access bearer.
 const privateName =
-  /(?:^|[._-])(?:env|secrets?|credentials?|passwd|passwords?|private[-_]?keys?|api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|id[-_](?:rsa|dsa|ecdsa|ed25519)|authorized[-_]?keys|known[-_]?hosts|chats?|chat[-_]?history|messages?|conversations?|transcripts?|sessions?)(?:$|[._-])/i;
+  /(?:^|[._-])(?:env|secrets?|credentials?|passwd|passwords?|private|private[-_]?keys?|api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|id[-_](?:rsa|dsa|ecdsa|ed25519)|authorized[-_]?keys|known[-_]?hosts|chats?|chat[-_]?history|raw[-_]?chats?|messages?|conversations?|transcripts?|sessions?|prompts?|system[-_]?prompts?|private[-_]?reasoning|chain[-_]?of[-_]?thought|reasoning[-_]?logs?)(?:$|[._-])/i;
 const knownToken =
   /-----BEGIN [^\r\n-]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bglpat-[a-z0-9_-]{15,}\b|\bsk[-_][a-z0-9_-]{20,}\b|\bxox[baprs]-[a-z0-9-]{15,}\b|\bAIza[a-z0-9_-]{30,}\b|\beyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\b/i;
 function opaqueToken(text: string) {
@@ -141,10 +141,11 @@ function sensitiveContent(text: string) {
     /(?:密码|密钥|私钥|凭据)\s*[:=：]\s*\S+/u.test(text) ||
     /[a-z][a-z0-9+.-]*:\/\/[^\/\s:@]+:[^\/\s@]+@/i.test(text) ||
     /(?:\b[a-z]:[\\/]|\\\\[^\\\s]+\\|\/(?:home|Users|root|private|mnt\/[a-z])\/)/i.test(text) ||
-    (/"role"\s*:\s*"(?:user|assistant|system|developer)"/i.test(text) && /"content"\s*:/.test(text)) ||
-    (/^\s*(?:#{1,6}\s*)?(?:user|human)\s*[:：]/im.test(text) &&
-      /^\s*(?:#{1,6}\s*)?(?:assistant|system|developer)\s*[:：]/im.test(text)) ||
-    /(?:\bsystem[\s_-]*prompt\b|\bprivate[\s_-]*reasoning\b|\bchain[\s_-]*of[\s_-]*thought\b|系统提示词|私有推理|聊天记录|会话记录)/iu.test(
+    /"role"\s*:\s*"(?:user|assistant|system|developer)"/i.test(text) ||
+    /["'](?:analysis|reasoning|private[_-]?reasoning|chain[_-]?of[_-]?thought|system[_-]?prompt)["']\s*:/i.test(text) ||
+    /<\/?(?:analysis|think|reasoning|system|assistant|user|developer)(?:\s[^>]*)?>/i.test(text) ||
+    /^\s*(?:#{1,6}\s*)?(?:user|human|assistant|system|developer|用户|助手|系统|开发者)\s*[:：]/im.test(text) ||
+    /(?:\bsystem[\s_-]*prompt\b|\bprivate[\s_-]*reasoning\b|\bchain[\s_-]*of[\s_-]*thought\b|系统提示词|私有推理|私人推理|思维链|聊天记录|会话记录)/iu.test(
       text,
     )
   );
@@ -208,12 +209,12 @@ function ensureTable(db: DatabaseSync) {
     "CREATE TABLE IF NOT EXISTS " +
       TABLE +
       " (" +
-      "seq INTEGER PRIMARY KEY,idHash TEXT NOT NULL UNIQUE,requestHash TEXT NOT NULL,checkpointId TEXT NOT NULL UNIQUE," +
+      "seq INTEGER PRIMARY KEY,idHash TEXT NOT NULL,requestHash TEXT NOT NULL,checkpointId TEXT NOT NULL UNIQUE," +
       "task TEXT NOT NULL,run INTEGER NOT NULL CHECK(run>0),version INTEGER NOT NULL CHECK(version>0),route TEXT NOT NULL," +
       "routeHash TEXT NOT NULL,policyHash TEXT NOT NULL,name TEXT NOT NULL,sha256 TEXT NOT NULL,bytes INTEGER NOT NULL," +
       "publishedAt TEXT NOT NULL,text TEXT NOT NULL CHECK(bytes=length(CAST(text AS BLOB)) AND bytes BETWEEN 1 AND " +
       CHECKPOINT_CONTENT_BYTES +
-      ")) STRICT",
+      "),UNIQUE(run,idHash)) STRICT",
   );
 }
 function tableExists(db: DatabaseSync) {
@@ -324,7 +325,9 @@ export function storeCheckpoint(
   checkedPublish(request);
   ensureTable(db);
   const total = bounds(db);
-  const prior = db.prepare("SELECT " + FIELDS + " FROM " + TABLE + " WHERE idHash=?").get(request.idHash);
+  const prior = db
+    .prepare("SELECT " + FIELDS + " FROM " + TABLE + " WHERE run=? AND idHash=?")
+    .get(scope.run, request.idHash);
   if (prior) {
     const row = checkedRow(prior);
     requireThat(
