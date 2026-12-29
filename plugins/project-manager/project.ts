@@ -27,6 +27,14 @@ import {
   type CodeValidationPreparation,
 } from "./source-review.ts";
 import { captureSourceEvidence, verifySourceEvidence } from "./source-evidence.ts";
+import {
+  recommendModelRoute,
+  routeFingerprint,
+  validateModelRoutingPolicy,
+  type ModelRoutingPolicy,
+  type RoutingCapability,
+  type RoutingDecision,
+} from "./model-routing.ts";
 import { evidenceIndex } from "./memory-evidence.ts";
 import {
   captureIdeaBasis,
@@ -94,6 +102,8 @@ export type Config = {
   memorySharing?: MemorySharing;
   /** Explicit owner policy; without it ideas are advisory and automatic task expansion is disabled. */
   dynamicIntent?: DynamicIntentPolicy;
+  /** Owner opt-in; only confirmed next executor attempts may change route. */
+  modelRouting?: ModelRoutingPolicy;
   tokenBudgets?: Record<string, { limit: number; reserve: number }>;
 };
 export type ApprovedPlanning = {
@@ -123,6 +133,9 @@ type Approval = {
   decision?: string;
 };
 type Retry = { reason: string; change: string };
+export type RoutingOptions = { allowOfflineFixture?: true; now?: number };
+type RoutingRecord = RoutingDecision & { omittedCandidates: number };
+type PendingRoute = { version: number; route: string; reason: string; kind: "owner" | "automatic" };
 type Work = Task & {
   version: number;
   priority: number;
@@ -137,6 +150,8 @@ type Work = Task & {
   regenerateFrom?: Record<string, number>;
   retry?: Retry;
   problem?: string;
+  routing?: RoutingRecord;
+  pendingRoute?: PendingRoute;
   versions: { version: number; goal: string; outputs: Output[] }[];
 };
 export type Attempt = {
@@ -163,6 +178,11 @@ export type Attempt = {
   reviewEvidence?: ReviewEvidence[];
   codeReviewBinding?: string;
   launch?: "unconfirmed" | "started" | "not-started";
+  routing?: RoutingRecord;
+  /** Explicit offline test dispatch only; normal ticks never authorize probes marked as fixtures. */
+  routingFixture?: true;
+  /** Conservative per-attempt token reservation for incomplete accounting. */
+  tokenReservation?: number;
 };
 export type Incident = {
   id: number;
@@ -210,6 +230,7 @@ type State = {
   confirmed?: boolean;
   codeValidation?: CodeValidationBinding;
   planningCaps?: ApprovedPlanning["caps"];
+  routingCapabilities?: RoutingCapability[];
 };
 
 const PLAN = "@plan";
@@ -220,6 +241,23 @@ const ID = /^[a-z][a-z0-9-]{0,47}$/;
 const FILE = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
 const MODEL = /^[a-z0-9][a-z0-9_.:-]{0,99}$/i;
 const words = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+function producerAllowed(c: Config, task: Task | undefined, id: string) {
+  const r = c.routes.find((each) => each.id === id);
+  if (
+    !r ||
+    id === c.reviewRoute ||
+    (task?.allowedRoutes && !task.allowedRoutes.includes(id)) ||
+    (c.direct && id !== c.manager)
+  )
+    return false;
+  const p = c.modelRouting;
+  return (
+    !p ||
+    (p.allowedRoutes.includes(id) &&
+      (!p.lockedRoute || p.lockedRoute === id) &&
+      (!p.lockedModel || p.lockedModel === r.model))
+  );
+}
 function requireThat(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
@@ -367,6 +405,18 @@ function checkConfig(c: Config) {
   validateMemorySharing(c);
   validateDynamicIntentPolicy(c.dynamicIntent, c);
   validateWorkspace(c);
+  validateModelRoutingPolicy(c.modelRouting, c.routes, c.reviewRoute);
+  if (c.modelRouting) {
+    requireThat(c.modelRouting.allowedRoutes.length <= 128, "Model routing allowlist exceeds bounded size");
+    requireThat(
+      c.tasks.every((t) => c.routes.some((r) => producerAllowed(c, t, r.id))),
+      "A task has no owner-authorized model route",
+    );
+    requireThat(
+      (c.dynamicIntent?.autoAdd?.routes ?? []).every((id) => producerAllowed(c, undefined, id)),
+      "Automatic task routes cannot exceed the model routing policy",
+    );
+  }
   requireThat(
     c.sourceReview === undefined ||
       (c.sourceReview === true &&
@@ -438,6 +488,7 @@ function appendTask(s: State, task: Task, routeId: string, reason: string) {
   const selected = route(s, routeId);
   requireThat(selected.id !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
   requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
+  requireThat(producerAllowed(s.config, task, selected.id), "Route conflicts with the owner model routing policy");
   checkConfig({ ...s.config, tasks: [...s.tasks, task] });
   s.config.tasks.push(task);
   s.tasks.push({
@@ -478,7 +529,8 @@ function tally(s: State) {
       const counted = attempts.filter((a) => a.status === "done" && a.launch !== "not-started");
       const reserved = attempts.filter((a) => a.status !== "done").length;
       const tokenBudget = s.config.tokenBudgets?.[id];
-      const tokenSpent = counted.reduce((sum, a) => sum + chargedTokens(a.result?.usage, tokenBudget?.reserve ?? 0), 0);
+      const reservedFor = (a: Attempt) => Math.max(tokenBudget?.reserve ?? 0, a.tokenReservation ?? 0);
+      const tokenSpent = counted.reduce((sum, a) => sum + chargedTokens(a.result?.usage, reservedFor(a)), 0);
       const actual = (field: "input" | "output" | "cached" | "cost") => {
         if (!counted.length) return null;
         const known = counted.flatMap((a) => usageReported(a.result?.usage, field) ?? []);
@@ -503,10 +555,7 @@ function tally(s: State) {
               spent: tokenSpent,
               reserved: attempts
                 .filter((a) => a.status !== "done")
-                .reduce(
-                  (sum, a) => sum + Math.max(tokenBudget.reserve, chargedTokens(a.result?.usage, tokenBudget.reserve)),
-                  0,
-                ),
+                .reduce((sum, a) => sum + Math.max(reservedFor(a), chargedTokens(a.result?.usage, reservedFor(a))), 0),
               estimatedAttempts: counted.filter(
                 (a) => !usageMeasured(a.result?.usage, "input") || !usageMeasured(a.result?.usage, "output"),
               ).length,
@@ -521,6 +570,57 @@ function tally(s: State) {
       ];
     }),
   );
+}
+
+function routingDecision(s: State, id: string, options: RoutingOptions = {}): RoutingDecision {
+  const task = s.tasks.find((t) => t.id === id);
+  const policy = s.config.modelRouting;
+  if (policy && hold(s, id))
+    return {
+      status: "blocked",
+      task: id,
+      version: task?.version,
+      currentRoute: task?.route,
+      reasons: ["task-held"],
+      explanation: "Current owner approval or dynamic idea holds this task.",
+      candidates: [],
+    };
+  const effective =
+    policy && task && task.pendingRoute?.version === task.version
+      ? { ...policy, lockedRoute: task.pendingRoute.route }
+      : policy;
+  return recommendModelRoute({ ...s, budget: tally(s) }, id, effective, s.routingCapabilities ?? [], options);
+}
+
+// Keep the current decision and launch snapshot bounded and independent of CLI program paths / probe stdout.
+function routingRecord(decision: RoutingDecision): RoutingRecord {
+  const { candidates, ...base } = decision;
+  const record: RoutingRecord = { ...base, candidates: [], omittedCandidates: candidates.length };
+  const labels = (value: string | undefined) =>
+    value === undefined || /^[\p{L}\p{N} ._+()-]{1,160}$/u.test(value) ? value : "registered-app";
+  const ordered = candidates
+    .slice()
+    .sort(
+      (a, b) =>
+        Number(b.routeId === decision.selectedRouteId) - Number(a.routeId === decision.selectedRouteId) ||
+        Number(b.eligible) - Number(a.eligible) ||
+        (a.routeId < b.routeId ? -1 : a.routeId > b.routeId ? 1 : 0),
+    );
+  for (const c of ordered) {
+    if (record.candidates.length >= 16) break;
+    const entry = {
+      ...c,
+      app: labels(c.app)!,
+      ...(c.capability && { capability: { ...c.capability, defaultIdentity: labels(c.capability.defaultIdentity) } }),
+    };
+    record.candidates.push(entry);
+    if (Buffer.byteLength(JSON.stringify(record)) > 16 * 1024) {
+      record.candidates.pop();
+      break;
+    }
+    record.omittedCandidates--;
+  }
+  return record;
 }
 
 function sourceInput(s: State, source: Source, kind: string, details: Omit<Input, keyof Source | "kind" | "at"> = {}) {
@@ -600,6 +700,8 @@ function revise(s: State, task: Work, patch: Revision) {
     delete item.acceptedRun;
     delete item.problem;
     delete item.retry;
+    delete item.routing;
+    delete item.pendingRoute;
     for (const approval of s.approvals.filter((a) => a.task === item.id && !a.decision))
       approval.decision = "superseded";
     for (const incident of s.incidents.filter((entry) => entry.task === item.id && entry.status !== "resolved"))
@@ -642,6 +744,7 @@ function diagnose(s: State) {
     else if (task.problem) reason = "failed";
     else if (dependencies.length) reason = "dependency";
     else if (!task.route) reason = "planning";
+    else if (task.routing?.version === task.version && task.routing.status === "blocked") reason = "routing";
     return { task: task.id, reason, dependencies, failedDependencies };
   });
   const ready = tasks.filter((item) => item.reason === "queued").map((item) => item.task);
@@ -714,6 +817,7 @@ function evaluate(s: State) {
       task.outputs.every((o) => passes(o, task.reuse?.[o.name]))
     )
       task.accepted = task.reuse;
+    if (task.accepted || task.cancelled) delete task.pendingRoute;
   }
   if (!s.tasks.every((t) => t.accepted && !t.cancelled && !hold(s, t.id))) {
     delete s.delivery;
@@ -811,7 +915,9 @@ export class Project {
               words(a.reason) &&
               a.route !== config.reviewRoute &&
               config.routes.some((r) => r.id === a.route) &&
-              config.tasks.some((t) => t.id === a.id && t.allowedRoutes?.includes(a.route)),
+              config.tasks.some(
+                (t) => t.id === a.id && t.allowedRoutes?.includes(a.route) && producerAllowed(config, t, a.route),
+              ),
           ),
         "Pre-approved planning receipt does not match the authorized project configuration",
       );
@@ -976,6 +1082,143 @@ export class Project {
         },
       }),
     };
+  }
+  /** Trusted local host operation: CLI/authenticated owner is responsible for probe provenance, not worker output. */
+  registerRoutingCapabilities(source: Source, reports: readonly RoutingCapability[]) {
+    return this.change((s) => {
+      requireThat(s.config.modelRouting?.enabled, "Owner has not enabled model routing");
+      requireThat(Array.isArray(reports) && reports.length <= 128, "Invalid bounded routing capability report list");
+      const seen = new Set<string>(),
+        now = Date.now();
+      const allowedFields = new Set([
+        "route",
+        "provenance",
+        "available",
+        "cash",
+        "checkedAt",
+        "exactModel",
+        "exactEffort",
+        "defaultIdentity",
+        "edit",
+      ]);
+      const routeFields = new Set(["id", "app", "model", "use", "pool", "program", "command", "effort", "timeout"]);
+      const entries: readonly RoutingCapability[] = reports;
+      const normalized = entries
+        .map((report) => {
+          requireThat(
+            object(report) &&
+              Object.keys(report).every((k) => allowedFields.has(k)) &&
+              object(report.route) &&
+              Object.keys(report.route).every((k) => routeFields.has(k)),
+            "Unknown routing capability field",
+          );
+          const registered = s.config.routes.find((r) => r.id === report.route.id);
+          requireThat(
+            registered && !seen.has(registered.id) && routeFingerprint(registered) === routeFingerprint(report.route),
+            "Capability route is unregistered, duplicate or changed",
+          );
+          seen.add(registered.id);
+          requireThat(
+            ["live", "offline-fixture"].includes(report.provenance) &&
+              typeof report.available === "boolean" &&
+              ["subscription", "unknown"].includes(report.cash) &&
+              (report.checkedAt === undefined
+                ? report.provenance === "offline-fixture"
+                : positive(report.checkedAt) && report.checkedAt <= now) &&
+              (report.exactModel === undefined ||
+                (typeof report.exactModel === "string" && MODEL.test(report.exactModel))) &&
+              (report.exactEffort === undefined ||
+                (typeof report.exactEffort === "string" && /^[a-z]{1,64}$/.test(report.exactEffort))) &&
+              (report.defaultIdentity === undefined ||
+                (typeof report.defaultIdentity === "string" && report.defaultIdentity.length <= 256)) &&
+              (report.edit === undefined || typeof report.edit === "boolean"),
+            "Invalid routing capability identity or timestamp",
+          );
+          return {
+            route: registered,
+            provenance: report.provenance,
+            available: report.available,
+            cash: report.cash,
+            checkedAt: report.checkedAt,
+            exactModel: report.exactModel,
+            exactEffort: report.exactEffort,
+            defaultIdentity: report.defaultIdentity,
+            edit: report.edit,
+          };
+        })
+        .sort((a, b) => (a.route.id < b.route.id ? -1 : a.route.id > b.route.id ? 1 : 0));
+      const data = normalized.map(({ route, ...details }) => ({
+        routeId: route.id,
+        registration: createHash("sha256").update(routeFingerprint(route)).digest("hex"),
+        ...details,
+      }));
+      if (sourceInput(s, source, "routing-capabilities", { data })) s.routingCapabilities = normalized;
+      return { count: normalized.length };
+    });
+  }
+  routingCapabilitiesFresh(now = Date.now()) {
+    const s = this.read(),
+      policy = s.config.modelRouting;
+    if (!policy) return true;
+    return (
+      Number.isFinite(now) &&
+      policy.allowedRoutes.every((id) => {
+        const registered = s.config.routes.find((r) => r.id === id);
+        const reports = (s.routingCapabilities ?? []).filter((r) => r.route.id === id);
+        const cap = reports.length === 1 ? reports[0] : undefined;
+        return (
+          !!registered &&
+          !!cap &&
+          cap.provenance === "live" &&
+          routeFingerprint(cap.route) === routeFingerprint(registered) &&
+          typeof cap.checkedAt === "number" &&
+          Number.isFinite(cap.checkedAt) &&
+          cap.checkedAt <= now &&
+          now - cap.checkedAt <= (policy.capabilityMaxAgeMs ?? 600000)
+        );
+      })
+    );
+  }
+  routing(taskId: string, options: RoutingOptions = {}) {
+    return routingDecision(this.read(), taskId, options);
+  }
+  /** Owner-local policy change only at an authoritative idle boundary. No prior receipt or acceptance is rewritten. */
+  setModelRouting(source: Source, policy: ModelRoutingPolicy | undefined) {
+    return this.change((s) => {
+      const result = { enabled: policy !== undefined };
+      if (!sourceInput(s, source, "model-routing-policy", { data: policy ?? null })) return result;
+      requireThat(
+        !s.attempts.some((a) => a.status !== "done"),
+        "Wait for every active/unconfirmed attempt before changing model routing policy",
+      );
+      checkConfig({ ...s.config, tasks: s.tasks, modelRouting: policy });
+      if (policy !== undefined) s.config.modelRouting = policy;
+      else delete s.config.modelRouting;
+      delete s.routingCapabilities;
+      for (const task of s.tasks) {
+        delete task.routing;
+        delete task.pendingRoute;
+      }
+      return result;
+    });
+  }
+  requestRoute(source: Source, taskId: string, version: number, routeId: string, reason: string) {
+    return this.change((s) => {
+      const task = s.tasks.find((t) => t.id === taskId);
+      requireThat(
+        s.config.modelRouting?.enabled && task && words(reason) && reason.length <= 500,
+        "An enabled model policy, known task and bounded reason are required",
+      );
+      const result = { status: "queued" as const, task: taskId, version, route: routeId };
+      if (!sourceInput(s, source, "route-next", { task: taskId, version, data: { route: routeId, reason } }))
+        return result;
+      requireThat(
+        task.version === version && !task.accepted && !task.cancelled && producerAllowed(s.config, task, routeId),
+        "Route request is stale, task finished, or route is outside the owner locks",
+      );
+      task.pendingRoute = { version, route: routeId, reason, kind: "owner" };
+      return result;
+    });
   }
   memory(revision?: string) {
     requireThat(this.read().config.memorySharing?.enabled, "Project memory sharing is not enabled by the owner");
@@ -1400,6 +1643,7 @@ export class Project {
         route(s, value.route);
         requireThat(value.route !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
         requireThat(!task.allowedRoutes || task.allowedRoutes.includes(value.route), "这条路线不在任务单允许范围内");
+        requireThat(producerAllowed(s.config, task, value.route), "Retry route conflicts with the owner model lock");
         requireThat(usedCalls(s, task) < (task.maxCalls ?? 2), "本版本已达到任务调用上限");
         requireThat(
           !s.attempts.some(
@@ -1414,13 +1658,20 @@ export class Project {
         const approval = s.approvals.find((a) => a.task === id && a.kind === "quality" && !a.decision);
         if (approval) approval.decision = "retry";
         this.releaseTask(s, task, value.route, task.problem, value.change);
+        if (s.config.modelRouting)
+          task.pendingRoute = {
+            version: task.version,
+            route: value.route,
+            reason: value.change.slice(0, 500),
+            kind: "owner",
+          };
       } else {
         task.paused = action === "pause";
       }
       evaluate(s);
     });
   }
-  private shortage(s: State, r: Route, id: string) {
+  private shortage(s: State, r: Route, id: string, tokenReservation?: number) {
     const pool = tally(s)[r.pool];
     const final =
       s.config.finalReview &&
@@ -1434,7 +1685,8 @@ export class Project {
     const tokenDeficit = pool.tokenBudget
       ? pool.tokenBudget.spent +
         pool.tokenBudget.reserved +
-        (final + 1) * pool.tokenBudget.reserve -
+        final * pool.tokenBudget.reserve +
+        Math.max(pool.tokenBudget.reserve, tokenReservation ?? 0) -
         pool.tokenBudget.limit
       : 0;
     return { pool, deficit, final, tokenDeficit };
@@ -1623,7 +1875,7 @@ export class Project {
     }
     if (stale) evaluate(s);
   }
-  claim() {
+  claim(options: RoutingOptions = {}) {
     return this.change((s) => {
       if (
         s.tasks.some(
@@ -1644,6 +1896,44 @@ export class Project {
       if (idea) return idea;
       let id: string | undefined;
       let task: Work | undefined;
+      let chosenRouting: { route: Route; record: RoutingRecord; tokenReservation?: number; fixture?: true } | undefined;
+      const nextExecutor = (t: Work) => {
+        if (!s.config.modelRouting) return this.reserve(s, route(s, t.route!), t.id);
+        const decision = routingDecision(s, t.id, options);
+        t.routing = routingRecord(decision);
+        if (decision.status !== "recommended" || !decision.selectedRouteId) return false;
+        const selected = route(s, decision.selectedRouteId);
+        const candidate = decision.candidates.find((c) => c.routeId === selected.id && c.eligible);
+        if (!candidate || !producerAllowed(s.config, t, selected.id)) return false;
+        const amount =
+          candidate.budget?.tokens?.nextReservation ??
+          (candidate.tokens.value === undefined ? undefined : Math.ceil(candidate.tokens.value));
+        if (amount !== undefined && (!Number.isSafeInteger(amount) || amount < 0)) return false;
+        // The policy evaluator already applies hard caps and reserves for review. Recheck the actual state ledger
+        // inside this same transaction before creating the new attempt that consumes the reservation.
+        const shortage = this.shortage(s, selected, t.id, amount);
+        if (shortage.deficit > 0 || shortage.tokenDeficit > 0) {
+          t.routing = routingRecord({
+            ...decision,
+            status: "blocked",
+            selectedRouteId: undefined,
+            reasons: [shortage.deficit > 0 ? "pool-calls" : "pool-tokens"],
+            explanation: "The current reservation no longer fits the authorization.",
+          });
+          return false;
+        }
+        const fixture = options.allowOfflineFixture === true && candidate.capability?.provenance === "offline-fixture";
+        chosenRouting = {
+          route: selected,
+          record: t.routing,
+          tokenReservation: amount,
+          ...(fixture && { fixture: true }),
+        };
+        t.route = selected.id;
+        t.reason = (t.pendingRoute?.kind === "owner" ? "Owner pinned the next route. " : "") + decision.explanation;
+        delete t.pendingRoute;
+        return true;
+      };
       const triage =
         s.status === "working" &&
         s.config.directTriage &&
@@ -1709,7 +1999,7 @@ export class Project {
                 s.tasks.some((dep) => dep.id === d && dep.accepted && !dep.cancelled && !hold(s, d)),
               ) &&
               this.canTry(s, t) &&
-              this.reserve(s, route(s, t.route), t.id),
+              nextExecutor(t),
           );
         if (!task) {
           if (
@@ -1834,7 +2124,7 @@ export class Project {
         s.attempts.push(attempt);
         return attempt;
       }
-      const selected = route(s, roleRoute(s, id));
+      const selected = chosenRouting?.route ?? route(s, roleRoute(s, id));
       let codeFiles: Record<string, string> | undefined;
       if (id === FINAL && s.config.sourceReview) {
         if (!s.codeValidation) return;
@@ -1873,6 +2163,11 @@ export class Project {
         status: "reserved",
         at: new Date().toISOString(),
         reason: task?.reason ?? "负责人指定的经理",
+        ...(chosenRouting && {
+          routing: chosenRouting.record,
+          tokenReservation: chosenRouting.tokenReservation,
+          ...(chosenRouting.fixture && { routingFixture: true }),
+        }),
         outputs: (coding ? task!.outputs : task?.outputs.filter((o) => !passes(o, task!.reuse?.[o.name]))) ?? [],
         dependencyVersions: Object.fromEntries(deps.map((d) => [d.id, d.version])),
         ...(coding && {
@@ -1938,6 +2233,10 @@ export class Project {
     return false;
   }
   private releaseTask(s: State, task: Work, routeId: string, reason: string, change: string) {
+    requireThat(
+      !s.config.modelRouting || producerAllowed(s.config, task, routeId),
+      "Retry route conflicts with owner model routing policy",
+    );
     task.retry = { reason, change };
     task.route = routeId;
     task.reason = change;
@@ -2018,12 +2317,80 @@ export class Project {
     });
     return classified;
   }
+  private technicalReroute(s: State, task: Work, a: Attempt, kind: IncidentKind, payload: unknown) {
+    if (
+      !s.config.modelRouting ||
+      a.status !== "done" ||
+      a.launch !== "started" ||
+      a.version !== task.version ||
+      !a.result ||
+      a.result.outcome === "cancelled" ||
+      a.result.outcome === "nothing" ||
+      !["adapter-error", "timeout", "invalid-output", "acceptance-failed"].includes(kind) ||
+      task.accepted ||
+      task.cancelled ||
+      task.paused ||
+      hold(s, task.id) ||
+      s.attempts.some((x) => x.task === task.id && x.status !== "done") ||
+      s.attempts.findLast((x) => x.task === task.id && x.version === task.version)?.run !== a.run ||
+      Object.keys(a.dependencyVersions).length !== new Set(task.dependencies).size ||
+      !task.dependencies.every((id) =>
+        s.tasks.some(
+          (dep) =>
+            dep.id === id && dep.version === a.dependencyVersions[id] && dep.accepted && !dep.cancelled && !hold(s, id),
+        ),
+      ) ||
+      (codingTask(s.config, task.id) && !sameCodingDependencies(s.config, s.tasks, task, a))
+    )
+      return false;
+    // A model's declared kind must not turn a permission, environment, budget or source-integrity blocker into
+    // authority for another launch. Retain the existing triage/human path for all such outcomes.
+    const body = object(payload) ? payload : {};
+    const stated = [a.result.error, a.report, body.kind, body.report, body.suggest].filter(words).join(" ");
+    if (
+      /permission|access denied|eacces|forbidden|enoent|not found|login|environment|dependency|cancel|quota|billing|payment|subscription|rate.?limit|source evidence|权限|找不到|未安装|登录|环境|依赖|取消|额度|付款|订阅/i.test(
+        stated,
+      )
+    )
+      return false;
+    const decision = routingDecision(s, task.id, a.routingFixture ? { allowOfflineFixture: true } : {});
+    task.routing = routingRecord(decision);
+    const next = decision.status === "recommended" ? decision.selectedRouteId : undefined;
+    if (
+      !next ||
+      next === a.route.id ||
+      !producerAllowed(s.config, task, next) ||
+      s.attempts.some(
+        (old) =>
+          old.task === task.id &&
+          old.version === task.version &&
+          old.route.id === next &&
+          old.status === "done" &&
+          old.launch !== "not-started",
+      )
+    )
+      return false; // Do not automatically oscillate between routes already tried on this task version.
+    const why =
+      "Definitive terminal technical failure in run " + a.run + "; verified next-route recommendation " + next;
+    this.releaseTask(s, task, next, task.problem ?? kind, why);
+    if (task.pendingRoute?.kind !== "owner")
+      task.pendingRoute = { version: task.version, route: next, reason: why, kind: "automatic" };
+    return true;
+  }
   private failure(s: State, id: string, reason: string, attempt?: Attempt, payload?: unknown, forceHuman = false) {
     const task = s.tasks.find((t) => t.id === id);
     const classified = attempt ? this.recordIncident(s, attempt, payload, reason) : undefined;
     const detail = attempt?.report || classified?.error || reason;
     if (task) task.problem = detail;
     else s.status = "blocked";
+    if (
+      task &&
+      attempt &&
+      classified &&
+      !forceHuman &&
+      this.technicalReroute(s, task, attempt, classified.kind, payload)
+    )
+      return;
     const exhausted = !!task && usedCalls(s, task) >= (task.maxCalls ?? 2);
     const managerCanTriage = !!task && !s.config.direct && !exhausted && id !== TRIAGE && !forceHuman;
     if (managerCanTriage) return;
@@ -2091,7 +2458,8 @@ export class Project {
       routeId &&
       routeId !== s.config.reviewRoute &&
       s.config.routes.some((item) => item.id === routeId) &&
-      (!task.allowedRoutes || task.allowedRoutes.includes(routeId));
+      (!task.allowedRoutes || task.allowedRoutes.includes(routeId)) &&
+      producerAllowed(s.config, task, routeId);
     if (
       result.outcome === "done" &&
       (action === "retry" || action === "reroute") &&
@@ -2227,6 +2595,11 @@ export class Project {
         try {
           proposal = validateManagerIdeaAdvice(payload, item.request, item.basis, s, ideaCounters(s));
           requireThat(
+            proposal.advice.action !== "add" ||
+              producerAllowed(s.config, proposal.advice.newTask, proposal.advice.route),
+            "Idea executor route conflicts with owner model routing policy",
+          );
+          requireThat(
             proposal.advice.action !== "conflict" ||
               proposal.advice.options.every((o) => !["dismiss", "adopt"].includes(o.id)),
             "Conflict alternative IDs cannot use reserved decisions",
@@ -2335,7 +2708,9 @@ export class Project {
               words(t.reason) &&
               s.tasks.some(
                 (w) =>
-                  w.id === t.id && (w.allowedRoutes ?? s.config.routes.map((r) => r.id)).includes(t.route as string),
+                  w.id === t.id &&
+                  (w.allowedRoutes ?? s.config.routes.map((r) => r.id)).includes(t.route as string) &&
+                  producerAllowed(s.config, w, t.route as string),
               ) &&
               s.config.routes.some((r) => r.id === t.route),
           ) ||
