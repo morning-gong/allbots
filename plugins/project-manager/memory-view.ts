@@ -1,0 +1,554 @@
+// The opt-in memory view is a bounded projection of authoritative project state, never a copy of raw prompts,
+// model receipts, conversations, filesystem locators or private input. Snapshots are derived caches, not audit events.
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+
+export type MemorySharing = { enabled: true; readers?: Record<string, { tasks: string[]; source?: true }> };
+type MemoryConfig = { tasks: readonly { id: string }[]; memorySharing?: unknown };
+const ID = /^[a-z][a-z0-9-]{0,47}$/;
+const FILE = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
+const DIGEST = /^[a-f0-9]{64}$/;
+const GIT_DIGEST = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const FORMAT = "allbots-project-memory-v1";
+export const MEMORY_BYTES = 64 * 1024;
+export const MEMORY_HISTORY = 128;
+export const MEMORY_TASK_LIMIT = 128;
+const MAX_READERS = 64;
+const MAX_GRANTS = 64;
+const SECTION_LIMIT = { tasks: 128, attempts: 128, incidents: 128, decisions: 128, artifacts: 256 };
+const SECTION_BYTES = { tasks: 24_000, attempts: 10_000, incidents: 8_000, decisions: 6_000, artifacts: 14_000 };
+const object = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const own = Object.hasOwn;
+const plainRecord = (v: unknown): v is Record<string, unknown> =>
+  object(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+function required(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+export function validateMemorySharing(config: MemoryConfig): void {
+  const policy = config.memorySharing;
+  if (policy === undefined) return;
+  required(
+    plainRecord(policy) &&
+      own(policy, "enabled") &&
+      policy.enabled === true &&
+      Object.keys(policy).every((k) => k === "enabled" || k === "readers"),
+    "Memory sharing requires explicit owner policy {enabled:true, readers?...}",
+  );
+  const ids = new Set(config.tasks.map((t) => t.id));
+  required(
+    config.tasks.length <= MEMORY_TASK_LIMIT && ids.size === config.tasks.length && [...ids].every((id) => ID.test(id)),
+    "Memory sharing task limit or invalid task ID",
+  );
+  if (policy.readers === undefined) return;
+  required(plainRecord(policy.readers) && Object.keys(policy.readers).length <= MAX_READERS, "Invalid memory readers");
+  for (const [reader, grant] of Object.entries(policy.readers)) {
+    required(ID.test(reader) && ids.has(reader), "Memory reader must be a registered task");
+    required(
+      plainRecord(grant) &&
+        Object.keys(grant).every((key) => key === "tasks" || key === "source") &&
+        own(grant, "tasks") &&
+        Array.isArray(grant.tasks) &&
+        grant.tasks.length > 0 &&
+        grant.tasks.length <= MAX_GRANTS &&
+        new Set(grant.tasks).size === grant.tasks.length &&
+        grant.tasks.every(
+          (target) => typeof target === "string" && ID.test(target) && target !== reader && ids.has(target),
+        ) &&
+        (grant.source === undefined || (own(grant, "source") && grant.source === true)),
+      "Memory grant requires exact other registered task IDs and optional explicit source:true",
+    );
+  }
+}
+
+export function memoryGrant(config: MemoryConfig, reader: string): { tasks: string[]; source?: true } | undefined {
+  validateMemorySharing(config);
+  if (!ID.test(reader) || !config.tasks.some((t) => t.id === reader)) return;
+  const policy = config.memorySharing as MemorySharing | undefined;
+  if (!policy?.enabled || !policy.readers || !own(policy.readers, reader)) return;
+  const grant = policy.readers[reader];
+  return { tasks: [...grant.tasks], ...(grant.source && { source: true }) };
+}
+
+type Objective = { text?: string; redacted?: true; truncated?: true };
+type ConfigView = MemoryConfig & {
+  goal: string;
+  acceptance: string;
+  manager: string;
+  reviewRoute?: string;
+  finalReview?: boolean;
+  humanAcceptance?: boolean;
+  sourceReview?: true;
+  workspace?: { base: string; tasks: readonly string[] };
+};
+type TaskView = {
+  id: string;
+  goal: string;
+  version: number;
+  dependencies: readonly string[];
+  outputs?: readonly { name: string }[];
+  route?: string;
+  priority?: number;
+  paused?: boolean;
+  cancelled?: boolean;
+  accepted?: Record<string, string>;
+  acceptedRun?: number;
+  problem?: string;
+};
+type AttemptView = {
+  run: number;
+  task: string;
+  version: number;
+  route: { id: string };
+  status: string;
+  at?: string;
+  finished?: string;
+  launch?: string;
+  result?: { outcome?: string };
+  sourceSha256?: string;
+  reviewEvidence?: readonly unknown[];
+  codeReviewBinding?: string;
+};
+type IncidentView = {
+  id: number;
+  task: string;
+  run: number;
+  version: number;
+  kind: string;
+  status: string;
+  at?: string;
+};
+type DecisionView = { id: number; task: string; kind: string; decision?: string };
+export type MemoryState = {
+  config: ConfigView;
+  status: string;
+  tasks: readonly TaskView[];
+  attempts: readonly AttemptView[];
+  incidents: readonly IncidentView[];
+  approvals: readonly DecisionView[];
+  inputs?: readonly { at?: string }[];
+  review?: boolean;
+  confirmed?: boolean;
+  codeValidation?: { id?: string; sha256?: string; proofSha256?: string; target?: { expectedHead?: string } };
+};
+
+type MemoryTask = {
+  id: string;
+  goal: Objective;
+  version: number;
+  route?: string;
+  priority?: number;
+  dependencies: string[];
+  omittedDependencies: number;
+  status: string;
+  acceptedRun?: number;
+  sourceVersion?: string;
+};
+type MemoryAttempt = {
+  run: number;
+  task: string;
+  version: number;
+  route?: string;
+  status: string;
+  outcome?: string;
+  launch?: string;
+  at?: string;
+  finished?: string;
+  sourceVersion?: string;
+};
+type MemoryIncident = {
+  id: number;
+  task: string;
+  run: number;
+  version: number;
+  kind: string;
+  status: string;
+  at?: string;
+};
+type MemoryDecision = { id: number; task: string; kind: string; status: string };
+type MemoryArtifact = {
+  kind: "artifact" | "source";
+  task: string;
+  version: number;
+  name: string;
+  sha256: string;
+  bytes?: number;
+  run?: number;
+};
+type MemoryContent = {
+  project: { goal: Objective; acceptance: Objective; status: string; manager?: string; reviewer?: string };
+  verification: {
+    review: "not-requested" | "pending" | "passed" | "failed";
+    acceptance: "not-required" | "pending" | "confirmed";
+    reviewEvidenceCount: number;
+    sourceReview: boolean;
+    baseVersion?: string;
+    candidateVersion?: string;
+    sourceBinding?: string;
+    validationProof?: string;
+  };
+  tasks: MemoryTask[];
+  attempts: MemoryAttempt[];
+  incidents: MemoryIncident[];
+  decisions: MemoryDecision[];
+  artifacts: MemoryArtifact[];
+  omitted: Record<keyof typeof SECTION_LIMIT | "dependencies" | "historicalAttempts", number>;
+};
+export type ProjectMemory = MemoryContent & { format: typeof FORMAT; revision: string; updatedAt: string | null };
+
+const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const safeId = (id: unknown) => (typeof id === "string" && ID.test(id) ? id : undefined);
+const safeHash = (hash: unknown, git = false) =>
+  typeof hash === "string" && (git ? GIT_DIGEST : DIGEST).test(hash) ? hash : undefined;
+const positive = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+const bytes = (s: string) => Buffer.byteLength(s, "utf8");
+const byteSize = (value: unknown) => bytes(JSON.stringify(value));
+const oneOf = (v: unknown, choices: string[], fallback = "unknown") =>
+  typeof v === "string" && choices.includes(v) ? v : fallback;
+const projectStates = ["planning", "working", "awaiting-acceptance", "accepted", "blocked"];
+const incidentKinds = [
+  "adapter-error",
+  "timeout",
+  "invalid-output",
+  "acceptance-failed",
+  "blocked",
+  "dependency",
+  "permission",
+  "environment",
+  "budget",
+  "unknown",
+];
+const approvalKinds = ["budget", "conflict", "quality", "acceptance"];
+const decisionIds = ["accept", "revise", "keep", "pause", "increase", "retry", "triaged", "superseded"];
+const referenceTask = (value: string, known: Set<string>) =>
+  known.has(value) ||
+  ["@plan", "@review", "@triage", "@accept"].includes(value) ||
+  (value.startsWith("@triage:") && known.has(value.slice("@triage:".length)));
+const safeTime = (v: unknown) => {
+  if (typeof v !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(v)) return;
+  const at = Date.parse(v);
+  if (Number.isFinite(at)) return new Date(at).toISOString();
+};
+
+// Only the owner's explicit objective fields are eligible text. Never copy arbitrary model messages, and fail closed
+// for recognizable secrets/paths/chat or opaque token-shaped strings. This is NOT a general PII classifier.
+const sensitive =
+  /(?:[\\/]|https?:|www\.|[a-z]+:\/\/|(?:api[\s_-]*key|access[\s_-]*token|auth(?:orization)?[\s_-]*(?:key|token)|bearer|password|passwd|credentials?|secret|private[\s_-]*key|system[\s_-]*prompt|private[\s_-]*reasoning|chain[\s_-]*of[\s_-]*thought|chat[\s_-]*(?:history|transcript)|-----BEGIN|密钥|口令|密码|私钥|凭据|令牌|私有推理|系统提示词|聊天记录)|\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza)[A-Za-z0-9_-]+|[A-Za-z0-9_+=-]{24,}|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})/iu;
+function objective(value: unknown, max = 512): Objective {
+  if (typeof value !== "string" || !value.trim()) return {};
+  // Normalize first; obscured controls are a reason to withhold rather than publish a misleading partial redaction.
+  const normalized = value.normalize("NFKC").replace(/\s+/gu, " ").trim();
+  if (
+    /[\p{Cc}\p{Cf}]/u.test(normalized) ||
+    sensitive.test(normalized) ||
+    /\b(?:token|key|pwd|pass|authorization)\b\s*[:=]/iu.test(normalized)
+  )
+    return { redacted: true };
+  let used = 0;
+  let text = "";
+  for (const point of normalized) {
+    const n = bytes(point);
+    if (used + n > max) return { text, truncated: true };
+    used += n;
+    text += point;
+  }
+  return { text };
+}
+
+function timeOf(state: MemoryState) {
+  let latest: string | null = null;
+  const include = (value: unknown) => {
+    const date = safeTime(value);
+    if (date && (!latest || date > latest)) latest = date;
+  };
+  for (const item of state.inputs ?? []) include(item.at);
+  for (const attempt of state.attempts) {
+    include(attempt.at);
+    include(attempt.finished);
+  }
+  for (const incident of state.incidents) include(incident.at);
+  return latest;
+}
+const revisionFor = (content: MemoryContent) => hash(JSON.stringify({ format: FORMAT, ...content }));
+function taskStatus(task: TaskView, current?: AttemptView) {
+  if (task.cancelled) return "cancelled";
+  if (task.accepted) return "output-checks-passed";
+  if (current && current.version !== task.version && current.status !== "done") return "waiting-stale-attempt";
+  if (current?.status === "unknown") return "unknown";
+  if (current?.status === "reserved") return "running";
+  if (task.paused) return "paused";
+  if (task.problem) return "blocked";
+  return task.route ? "queued" : "unassigned";
+}
+
+// Mutable source state stays outside the returned view. Bounded sections contain only short owner objectives,
+// enums, stable IDs, counters, and immutable index digests. Each section's omitted count is explicit.
+export function buildProjectMemory(state: MemoryState): ProjectMemory | undefined {
+  if (state.config.memorySharing === undefined) return;
+  validateMemorySharing(state.config);
+  const known = new Set(state.config.tasks.map((task) => task.id));
+  const tasks = state.tasks.filter((t) => known.has(t.id) && positive(t.version));
+  const latest = new Map<string, AttemptView>();
+  const system = new Set(["@plan", "@review", "@triage"]);
+  let ignoredHistory = 0;
+  for (const attempt of state.attempts) {
+    if (
+      !positive(attempt.run) ||
+      !positive(attempt.version) ||
+      !(
+        known.has(attempt.task) ||
+        system.has(attempt.task) ||
+        (attempt.task.startsWith("@triage:") && known.has(attempt.task.slice("@triage:".length)))
+      )
+    )
+      continue;
+    const task = tasks.find((t) => t.id === attempt.task);
+    if (task && task.version !== attempt.version && attempt.status === "done") {
+      ignoredHistory++;
+      continue;
+    }
+    const previous = latest.get(attempt.task);
+    if (previous) ignoredHistory++;
+    if (!previous || previous.run < attempt.run) latest.set(attempt.task, attempt);
+  }
+  const reviewed = latest.get("@review");
+  const content: MemoryContent = {
+    project: {
+      goal: objective(state.config.goal),
+      acceptance: objective(state.config.acceptance),
+      status: oneOf(state.status, projectStates),
+      manager: safeId(state.config.manager),
+      reviewer: safeId(state.config.reviewRoute),
+    },
+    verification: {
+      review: !state.config.finalReview
+        ? "not-requested"
+        : state.review === true
+          ? "passed"
+          : state.review === false
+            ? "failed"
+            : "pending",
+      acceptance: !state.config.humanAcceptance ? "not-required" : state.confirmed === true ? "confirmed" : "pending",
+      reviewEvidenceCount: state.review === true ? (reviewed?.reviewEvidence?.length ?? 0) : 0,
+      sourceReview: state.config.sourceReview === true,
+      baseVersion: safeHash(state.config.workspace?.base, true),
+      candidateVersion: safeHash(state.codeValidation?.target?.expectedHead, true),
+      sourceBinding: safeHash(state.codeValidation?.sha256),
+      validationProof: safeHash(state.codeValidation?.proofSha256),
+    },
+    tasks: [],
+    attempts: [],
+    incidents: [],
+    decisions: [],
+    artifacts: [],
+    omitted: {
+      tasks: 0,
+      attempts: 0,
+      incidents: 0,
+      decisions: 0,
+      artifacts: 0,
+      dependencies: 0,
+      historicalAttempts: ignoredHistory,
+    },
+  };
+  const sizes = { tasks: 0, attempts: 0, incidents: 0, decisions: 0, artifacts: 0 };
+  function append<K extends keyof typeof SECTION_LIMIT>(section: K, entry: MemoryContent[K][number]) {
+    const target = content[section] as MemoryContent[K][number][];
+    const size = byteSize(entry) + 1;
+    if (target.length >= SECTION_LIMIT[section] || sizes[section] + size > SECTION_BYTES[section]) {
+      content.omitted[section]++;
+      return false;
+    }
+    target.push(entry);
+    // Reserve space for the envelope and growing omission counters. Never slice serialised JSON.
+    if (byteSize(content) <= MEMORY_BYTES - 1024) {
+      sizes[section] += size;
+      return true;
+    }
+    target.pop();
+    content.omitted[section]++;
+    return false;
+  }
+  const currentTasks = [...tasks].sort((a, b) => order(a.id, b.id));
+  const sourceTasks = new Set(state.config.workspace?.tasks ?? []);
+  const acceptedSource = (task: TaskView) =>
+    sourceTasks.has(task.id) && task.accepted && !task.cancelled && positive(task.acceptedRun)
+      ? state.attempts.find(
+          (a) =>
+            a.run === task.acceptedRun &&
+            a.task === task.id &&
+            a.version === task.version &&
+            a.status === "done" &&
+            a.result?.outcome === "done",
+        )
+      : undefined;
+  for (const task of currentTasks) {
+    const current = latest.get(task.id);
+    const source = acceptedSource(task);
+    const dependencies = [...new Set(task.dependencies.filter((id) => known.has(id)))].sort(order);
+    const omittedDependencies = dependencies.length - Math.min(32, dependencies.length);
+    const kept = append("tasks", {
+      id: task.id,
+      goal: objective(task.goal, 256),
+      version: task.version,
+      route: safeId(task.route),
+      priority: Number.isSafeInteger(task.priority) ? task.priority : undefined,
+      dependencies: dependencies.slice(0, 32),
+      omittedDependencies,
+      status: taskStatus(task, current),
+      acceptedRun: positive(task.acceptedRun) && task.accepted && !task.cancelled ? task.acceptedRun : undefined,
+      sourceVersion: safeHash(source?.sourceSha256),
+    });
+    content.omitted.dependencies += kept ? omittedDependencies : dependencies.length;
+  }
+  for (const attempt of [...latest.values()].sort((a, b) => a.run - b.run)) {
+    append("attempts", {
+      run: attempt.run,
+      task: attempt.task,
+      version: attempt.version,
+      route: safeId(attempt.route.id),
+      status: oneOf(attempt.status, ["reserved", "unknown", "done"]),
+      outcome: attempt.result?.outcome
+        ? oneOf(attempt.result.outcome, ["done", "failed", "nothing", "cancelled"])
+        : undefined,
+      launch: attempt.launch ? oneOf(attempt.launch, ["started", "not-started", "unconfirmed"]) : undefined,
+      at: safeTime(attempt.at),
+      finished: safeTime(attempt.finished),
+      sourceVersion: safeHash(attempt.sourceSha256),
+    });
+  }
+  // Latest/open decisions and incidents first so an old resolved history cannot push current blockers off the view.
+  for (const incident of [...state.incidents]
+    .filter((i) => referenceTask(i.task, known) && positive(i.id) && positive(i.run) && positive(i.version))
+    .sort((a, b) => Number(a.status === "resolved") - Number(b.status === "resolved") || b.id - a.id)) {
+    append("incidents", {
+      id: incident.id,
+      task: incident.task,
+      run: incident.run,
+      version: incident.version,
+      kind: oneOf(incident.kind, incidentKinds),
+      status: oneOf(incident.status, ["open", "triaging", "resolved", "human"]),
+      at: safeTime(incident.at),
+    });
+  }
+  for (const approval of [...state.approvals]
+    .filter((a) => referenceTask(a.task, known) && positive(a.id))
+    .sort((a, b) => Number(!!a.decision) - Number(!!b.decision) || b.id - a.id)) {
+    append("decisions", {
+      id: approval.id,
+      task: approval.task,
+      kind: oneOf(approval.kind, approvalKinds),
+      status: approval.decision
+        ? /^apply-\d{1,8}$/.test(approval.decision)
+          ? "applied-revision"
+          : oneOf(approval.decision, decisionIds, "decided")
+        : "pending",
+    });
+  }
+  for (const task of currentTasks) {
+    if (!task.accepted || task.cancelled) continue;
+    const outputs = new Set(task.outputs?.map((o) => o.name) ?? []);
+    for (const [name, text] of Object.entries(task.accepted).sort(([a], [b]) => order(a, b))) {
+      if (!FILE.test(name) || !outputs.has(name) || typeof text !== "string") {
+        content.omitted.artifacts++;
+        continue;
+      }
+      append("artifacts", {
+        kind: "artifact",
+        task: task.id,
+        version: task.version,
+        name,
+        sha256: hash(text),
+        bytes: bytes(text),
+        run: positive(task.acceptedRun) ? task.acceptedRun : undefined,
+      });
+    }
+    const source = acceptedSource(task),
+      digest = safeHash(source?.sourceSha256);
+    if (source && digest)
+      append("artifacts", {
+        kind: "source",
+        task: task.id,
+        version: task.version,
+        name: "@source/run-" + source.run,
+        sha256: digest,
+        run: source.run,
+      });
+  }
+  const result: ProjectMemory = {
+    format: FORMAT,
+    revision: revisionFor(content),
+    updatedAt: timeOf(state),
+    ...content,
+  };
+  required(byteSize(result) <= MEMORY_BYTES, "Memory snapshot exceeded bounded representation");
+  return result;
+}
+
+const TABLE = "project_memory_snapshots_v1";
+function available(db: DatabaseSync) {
+  return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(TABLE));
+}
+const selectLatest = "SELECT revision, snapshot FROM " + TABLE + " ORDER BY seq DESC LIMIT 1";
+type Stored = { revision: string; snapshot: string };
+function readStored(row: Stored | undefined): ProjectMemory | undefined {
+  if (!row) return;
+  const parsed = JSON.parse(row.snapshot);
+  required(
+    object(parsed) &&
+      parsed.format === FORMAT &&
+      parsed.revision === row.revision &&
+      typeof parsed.revision === "string" &&
+      DIGEST.test(parsed.revision) &&
+      byteSize(parsed) <= MEMORY_BYTES,
+    "Invalid stored project memory snapshot",
+  );
+  const { format: _format, revision, updatedAt: _updatedAt, ...content } = parsed;
+  required(revisionFor(content as MemoryContent) === revision, "Stored project memory revision mismatch");
+  return parsed as ProjectMemory;
+}
+
+/** Called inside the project mutation transaction. Only explicitly opted-in projects create this table. */
+export function storeProjectMemory(db: DatabaseSync, state: MemoryState): ProjectMemory | undefined {
+  const memory = buildProjectMemory(state);
+  if (!memory) return;
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS " +
+      TABLE +
+      " (seq INTEGER PRIMARY KEY, revision TEXT NOT NULL, updated_at TEXT, snapshot TEXT NOT NULL)",
+  );
+  const prior = readStored(db.prepare(selectLatest).get() as Stored | undefined);
+  if (prior?.revision === memory.revision) return prior;
+  db.prepare("INSERT INTO " + TABLE + " (revision,updated_at,snapshot) VALUES (?,?,?)").run(
+    memory.revision,
+    memory.updatedAt,
+    JSON.stringify(memory),
+  );
+  // Only discard redundant derived history; the original project state and audit remain intact.
+  db.prepare(
+    "DELETE FROM " + TABLE + " WHERE seq NOT IN (SELECT seq FROM " + TABLE + " ORDER BY seq DESC LIMIT ?)",
+  ).run(MEMORY_HISTORY);
+  return memory;
+}
+
+/** Read-only. Unknown or expired revisions return undefined; the caller must never substitute current memory. */
+export function readProjectMemory(db: DatabaseSync, revision?: string): ProjectMemory | undefined {
+  if (revision !== undefined)
+    required(typeof revision === "string" && DIGEST.test(revision), "Invalid memory revision");
+  if (!available(db)) return;
+  return readStored(
+    (revision === undefined
+      ? db.prepare(selectLatest).get()
+      : db
+          .prepare("SELECT revision,snapshot FROM " + TABLE + " WHERE revision=? ORDER BY seq DESC LIMIT 1")
+          .get(revision)) as Stored | undefined,
+  );
+}
+export function listProjectMemoryRevisions(db: DatabaseSync): { revision: string; updatedAt: string | null }[] {
+  if (!available(db)) return [];
+  return db
+    .prepare("SELECT revision,updated_at AS updatedAt FROM " + TABLE + " ORDER BY seq DESC LIMIT ?")
+    .all(MEMORY_HISTORY) as { revision: string; updatedAt: string | null }[];
+}
