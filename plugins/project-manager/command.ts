@@ -187,7 +187,7 @@ export default async function projectCommand([action, id, extra, last]: string[]
   try {
     const state = project.state();
     if (action === "code-validate")
-      return (await import("./source-review-command.ts")).codeValidationCommand(project, root, extra, last, show);
+      return await (await import("./source-review-command.ts")).codeValidationCommand(project, root, extra, last, show);
     if (action === "status") return show({ ...state, progress: summarize(state, root) });
     if (action === "progress") return show(summarize(state, root));
     if (action === "grant" || action === "input") {

@@ -164,3 +164,9 @@ node scripts/project-manager-demo.ts ./autoloop-single --run --single
 用 agent-autoloop project timeline <项目> 查看按 run 编号整理的当前持久化快照：任务版本、路线、依赖版本、预留/未知/终态、终态回执结果及未决审批。它不包含完整提示词、交付物或原始日志，也不启动模型、执行网络请求、补记回执或更改项目状态。预留并不等于模型正在运行；未知状态不要在无法核实原会话及终态证据时直接重派。
 
 设计参考：[T3 Code 子代理时间轴](https://t3.codes/docs/subagents)（[MIT](https://github.com/pingdotgg/t3code)）和 [Orca 调度尝试与终态区分](https://orca.dev/docs/cli/orchestration)（[MIT](https://github.com/stablyai/orca)）。这里独立实现简化的 CLI 快照，不复制外部代码，也不声称提供实时推送、完整事件溯源或自动恢复。
+## Goal-first bounded planning and code review
+
+For projects starting with an owner goal instead of prewritten task cards, see [goal proposals](../../docs/goal-proposals.md). The owner-prepared envelope, one-shot planning authorization, and exact proposal confirmation are separate gates.
+
+To require an independent review of actual Git differences and an owner-run integrated test rather than only textual task receipts, use the opt-in procedure in [source review](../../docs/source-review.md). No workflow automatically merges or pushes.
+
