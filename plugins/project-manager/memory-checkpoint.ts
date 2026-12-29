@@ -72,7 +72,7 @@ const isHash = (v: unknown): v is string => typeof v === "string" && SHA.test(v)
 const plain = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === "object" && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 const exact = (v: unknown, fields: string[]): v is Record<string, unknown> =>
-  plain(v) && Object.keys(v).length === fields.length && fields.every((k) => Object.hasOwn(v, k));
+  plain(v) && Reflect.ownKeys(v).length === fields.length && fields.every((k) => Object.hasOwn(v, k));
 const digest = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 /** The canonical JSON hash matches the transport policy/route identity; raw text is never normalized. */

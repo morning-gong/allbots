@@ -39,6 +39,23 @@ import {
 import { evidenceIndex } from "./memory-evidence.ts";
 import { validateMemoryClaims, type MemoryClaim } from "./memory-claims.ts";
 import {
+  assertCheckpointScope,
+  assertCheckpointTarget,
+  checkpointHash,
+  checkpointName,
+  MemoryCheckpointError,
+  storeCheckpoint,
+  storedCheckpoint,
+  storedCheckpointHistory,
+  storedCheckpointIndex,
+  type MemoryCheckpointDescriptor,
+  type MemoryCheckpointEvidence,
+  type MemoryCheckpointPublish,
+  type MemoryCheckpointRead,
+  type MemoryCheckpointScope,
+  type MemoryCheckpointTarget,
+} from "./memory-checkpoint.ts";
+import {
   captureIdeaBasis,
   codingAdditionAvailable,
   dynamicIdeaLimit,
@@ -476,6 +493,101 @@ function hold(s: State, task: string) {
   );
 }
 
+/** Recheck the authenticated transport scope against the authoritative current project, never a cached view. */
+function currentCheckpointAttempt(s: State, scope: MemoryCheckpointScope) {
+  assertCheckpointScope(scope);
+  const policy = s.config.memorySharing;
+  if (policy?.enabled !== true) throw new MemoryCheckpointError("unauthorized");
+  if (scope.policyHash !== checkpointHash(policy)) throw new MemoryCheckpointError("stale");
+  const tasks = s.tasks.filter((t) => t.id === scope.task);
+  const task = tasks.length === 1 ? tasks[0] : undefined;
+  const attempts = s.attempts.filter((a) => a.run === scope.run);
+  const attempt = attempts.length === 1 ? attempts[0] : undefined;
+  const registered = s.config.routes.find((r) => r.id === scope.route);
+  if (
+    !task ||
+    !attempt ||
+    !registered ||
+    task.version !== scope.version ||
+    task.route !== scope.route ||
+    attempt.task !== scope.task ||
+    attempt.version !== scope.version ||
+    attempt.status !== "reserved" ||
+    attempt.launch === "not-started" ||
+    attempt.route.id !== scope.route ||
+    checkpointHash(attempt.route) !== scope.routeHash ||
+    checkpointHash(registered) !== scope.routeHash ||
+    task.accepted !== undefined ||
+    task.paused ||
+    task.cancelled ||
+    task.problem ||
+    hold(s, task.id) ||
+    s.attempts.some((a) => a.task === task.id && a.run > attempt.run) ||
+    Object.keys(attempt.dependencyVersions).length !== new Set(task.dependencies).size ||
+    !task.dependencies.every((id) =>
+      s.tasks.some(
+        (dep) =>
+          dep.id === id &&
+          dep.version === attempt.dependencyVersions[id] &&
+          !!dep.accepted &&
+          !dep.cancelled &&
+          !hold(s, id),
+      ),
+    ) ||
+    (codingTask(s.config, task.id) && !sameCodingDependencies(s.config, s.tasks, task, attempt))
+  )
+    throw new MemoryCheckpointError("stale");
+  // The low-level trusted callback cannot grant provisional publishing/reading to a route whose
+  // managed adapter never receives the checkpoint capability, even if the rest of its scope matches.
+  if (!["codex", "claude", "antigravity"].includes(attempt.route.use)) throw new MemoryCheckpointError("unauthorized");
+  return { task, attempt, policy };
+}
+function currentCheckpointNames(current: ReturnType<typeof currentCheckpointAttempt>): string[] {
+  const { task, attempt, policy } = current;
+  const grant =
+    policy.checkpointPublishers && Object.hasOwn(policy.checkpointPublishers, task.id)
+      ? policy.checkpointPublishers[task.id]
+      : undefined;
+  if (!Array.isArray(grant) || !grant.length || !grant.every(checkpointName))
+    throw new MemoryCheckpointError("unauthorized");
+  // Owner registration is necessary but not sufficient: a reused/unassigned output is not
+  // automatically writable by this specific attempt, and an obsolete contract's name is not current.
+  const allowed = grant.filter(
+    (name) =>
+      task.outputs.filter((o) => o.name === name).length === 1 &&
+      attempt.outputs.filter((o) => o.name === name).length === 1,
+  );
+  if (!allowed.length) throw new MemoryCheckpointError("unauthorized");
+  return allowed;
+}
+function checkpointReadContext(s: State, readerScope: MemoryCheckpointScope, target: MemoryCheckpointTarget) {
+  const reader = currentCheckpointAttempt(s, readerScope);
+  const grant =
+    reader.policy.readers && Object.hasOwn(reader.policy.readers, readerScope.task)
+      ? reader.policy.readers[readerScope.task]
+      : undefined;
+  if (
+    target.targetTask === readerScope.task ||
+    grant?.checkpoints !== true ||
+    !Array.isArray(grant.tasks) ||
+    !grant.tasks.includes(target.targetTask)
+  )
+    throw new MemoryCheckpointError("unauthorized");
+  const candidates = s.attempts.filter((a) => a.run === target.run);
+  const attempt = candidates.length === 1 ? candidates[0] : undefined;
+  if (!attempt || attempt.task !== target.targetTask || attempt.version !== target.version)
+    throw new MemoryCheckpointError("stale");
+  const publisherScope: MemoryCheckpointScope = {
+    task: target.targetTask,
+    run: target.run,
+    version: target.version,
+    route: attempt.route.id,
+    routeHash: checkpointHash(attempt.route),
+    policyHash: readerScope.policyHash,
+  };
+  return { scope: publisherScope, names: currentCheckpointNames(currentCheckpointAttempt(s, publisherScope)) };
+}
+
 function ideaCounters(s: State) {
   const used = (s.ideas ?? []).flatMap((i) => (i.automatic ? [i.automatic] : []));
   return { autoTasks: used.length, autoCalls: used.reduce((sum, i) => sum + i.calls, 0) };
@@ -737,6 +849,11 @@ function sourceInput(s: State, source: Source, kind: string, details: Omit<Input
   }
   s.inputs.push({ ...source, ...details, kind, at: new Date().toISOString() });
   return true;
+}
+function originalLocalOwner(s: State, source: Source) {
+  const starts = s.inputs.filter((input) => input.kind === "start");
+  const start = starts.length === 1 ? starts[0] : undefined;
+  return !!start && source.entry === start.entry && source.actor === start.actor && source.actor === localActor();
 }
 
 function route(s: State, id: string) {
@@ -1149,6 +1266,27 @@ export class Project {
       throw error;
     }
   }
+  /** Serialize scope checks and private receipt operations with scheduler mutations. Unlike change(),
+   * this never refreshes ideas, writes project state, updates memory projections, or evaluates delivery. */
+  private checkpointTransaction<T>(step: (s: State) => T): T {
+    let started = false;
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      started = true;
+      const result = step(this.read());
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (started) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {}
+      }
+      if (error instanceof MemoryCheckpointError) throw error;
+      // Storage corruption/SQL errors must not expose raw database state or checkpoint content.
+      throw new MemoryCheckpointError("integrity");
+    }
+  }
   state() {
     const s = this.read();
     // Persisted projects from before attempt binding may have accepted code without any proof. Never export such
@@ -1349,6 +1487,38 @@ export class Project {
     requireThat(this.read().config.memorySharing?.enabled, "Project memory sharing is not enabled by the owner");
     return listProjectMemoryRevisions(this.db);
   }
+  publishCheckpoint(scope: MemoryCheckpointScope, request: MemoryCheckpointPublish): MemoryCheckpointDescriptor {
+    return this.checkpointTransaction((s) => {
+      const names = currentCheckpointNames(currentCheckpointAttempt(s, scope));
+      if (!request || !checkpointName(request.name)) throw new MemoryCheckpointError("invalid");
+      if (!names.includes(request.name)) throw new MemoryCheckpointError("unauthorized");
+      return storeCheckpoint(this.db, scope, request);
+    });
+  }
+  readCheckpointIndex(
+    readerScope: MemoryCheckpointScope,
+    target: MemoryCheckpointTarget,
+  ): MemoryCheckpointDescriptor[] {
+    return this.checkpointTransaction((s) => {
+      assertCheckpointTarget(target);
+      const publisher = checkpointReadContext(s, readerScope, target);
+      return storedCheckpointIndex(this.db, publisher.scope, publisher.names);
+    });
+  }
+  readCheckpoint(
+    readerScope: MemoryCheckpointScope,
+    target: MemoryCheckpointRead,
+  ): MemoryCheckpointEvidence | undefined {
+    return this.checkpointTransaction((s) => {
+      assertCheckpointTarget(target, true);
+      const publisher = checkpointReadContext(s, readerScope, target);
+      return storedCheckpoint(this.db, publisher.scope, publisher.names, target);
+    });
+  }
+  /** Local owner audit only; not a worker memory view. Includes historic metadata after policy revocation. */
+  checkpointHistory(): MemoryCheckpointDescriptor[] {
+    return this.checkpointTransaction(() => storedCheckpointHistory(this.db));
+  }
   enableMemory(source: Source, policy: MemorySharing) {
     this.change((s) => {
       requireThat(
@@ -1357,6 +1527,14 @@ export class Project {
       );
       validateMemorySharing({ ...s.config, tasks: s.tasks, memorySharing: policy });
       requireThat(policy?.enabled === true, "Explicit owner opt-in required");
+      if (
+        Object.hasOwn(policy, "checkpointPublishers") ||
+        Object.values(policy.readers ?? {}).some((r) => r.checkpoints === true)
+      )
+        requireThat(
+          originalLocalOwner(s, source),
+          "Provisional checkpoint grants require the original local project owner",
+        );
       if (!sourceInput(s, source, "memory-sharing", { data: policy })) return;
       s.config.memorySharing = policy;
     });
@@ -1568,12 +1746,7 @@ export class Project {
     return this.change((s) => {
       // The first configured entry can be a delegate. Bind the trusted local operation to the
       // actual immutable start record and local actor metadata, not the name of an entry/connector.
-      const starts = s.inputs.filter((input) => input.kind === "start");
-      const start = starts.length === 1 ? starts[0] : undefined;
-      requireThat(
-        start && source.entry === start.entry && source.actor === start.actor && source.actor === localActor(),
-        "Coding additions require the original local project owner",
-      );
+      requireThat(originalLocalOwner(s, source), "Coding additions require the original local project owner");
       requireThat(acknowledgePinnedWorkspace === true, "Explicit pinned-workspace acknowledgement required");
       requireThat(
         typeof source.id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,119}$/.test(source.id),
