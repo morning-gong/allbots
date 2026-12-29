@@ -29,6 +29,7 @@ import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from ".
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
 import { isolatedCwd } from "./worktree.ts";
+import { windowsArgument, windowsSupervisor } from "./windows-supervisor.ts";
 
 const DEFAULT_RUNS = path.join(HOME, "worker", "runs");
 const NOTHING: Usage = { input: 0, output: 0, cached: 0, cost: 0 };
@@ -279,27 +280,23 @@ export function createWorker({
     const argv = adapter.command(turn);
     const { out, err, exit, command } = files(entry);
     if (process.platform === "win32") {
-      writeFileSync(command, JSON.stringify({ argv, cwd, exit }), { mode: 0o600 });
+      const [program, args] = commandLine(argv);
+      if (!path.isAbsolute(program) && !/[\\/]/.test(program))
+        throw new Error(`Windows program not found on PATH: ${program}`);
+      const supervisor = windowsSupervisor();
+      writeFileSync(command, JSON.stringify({ program, arguments: args.map(windowsArgument).join(" "), cwd, exit }), {
+        mode: 0o600,
+      });
       const output = openSync(out, "w");
       const errors = openSync(err, "w");
       try {
-        const child = spawn(
-          process.execPath,
-          [
-            "--disable-warning=ExperimentalWarning",
-            path.join(import.meta.dirname, "run.ts"),
-            "--supervise",
-            command,
-            marker(entry),
-          ],
-          {
-            cwd,
-            env: { ...agentEnvironment(entry, managed?.excludedEnv), AGENT_AUTOLOOP_NODE: process.execPath },
-            detached: true,
-            windowsHide: true,
-            stdio: ["ignore", output, errors],
-          },
-        );
+        const child = spawn(supervisor, [command, marker(entry)], {
+          cwd,
+          env: agentEnvironment(entry, managed?.excludedEnv),
+          detached: true,
+          windowsHide: true,
+          stdio: ["ignore", output, errors],
+        });
         localSupervisors.set(marker(entry), child);
         child.on("error", (error) => log(`run ${entry.run}: ${error}`));
         child.unref();
