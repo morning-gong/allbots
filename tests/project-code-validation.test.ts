@@ -14,6 +14,7 @@ import {
 } from "../plugins/project-manager/code-validation.ts";
 
 const sources = {
+  ".gitattributes": "data.txt filter=allbots-validation-tripwire\n",
   "green.mjs": 'console.log("actual stdout"); console.error("actual stderr");',
   "red.mjs": 'console.error("test failed"); process.exitCode=7;',
   "timeout.mjs": "setInterval(()=>{},100);",
@@ -143,5 +144,45 @@ test("source identity and exact Node command are checked before any user code ru
     execFileSync("git", ["-C", req.checkout, "update-index", "--assume-unchanged", "data.txt"]);
     writeFileSync(join(req.checkout, "data.txt"), "hidden local modification");
     await assert.rejects(runCodeValidation(req), /Git blob/);
+  });
+});
+
+test("integration proof ignores Git replacement objects and never invokes an automatic clean filter", async () => {
+  await fixture(async (req) => {
+    const git = (...args: string[]) => execFileSync("git", ["-C", req.checkout, ...args], { encoding: "utf8" }).trim();
+    git("config", "--local", "filter.allbots-validation-tripwire.clean", "nonexistent-allbots-clean-tripwire");
+    git("config", "--local", "filter.allbots-validation-tripwire.required", "true");
+    // A real status query could invoke this driver. The direct tree/index/blob check needs no filter.
+    const data = join(req.checkout, "data.txt");
+    writeFileSync(data, readFileSync(data));
+    const before = await runCodeValidation(req);
+    assert.equal(before.passed, true, before.reason ?? "Clean source with a configured filter should validate");
+    assert.ok(verifyCodeValidation(req.evidenceDir, before.id, req));
+
+    // Construct a replacement commit with the same legitimate parent but unapproved source.
+    // The index is set to its tree while the checkout HEAD still names the approved commit.
+    writeFileSync(data, "unapproved replacement");
+    const oid = execFileSync("git", ["-C", req.checkout, "hash-object", "-w", "--no-filters", "data.txt"], {
+      encoding: "utf8",
+    }).trim();
+    git("update-index", "--cacheinfo", "100644," + oid + ",data.txt");
+    const replacedTree = git("write-tree");
+    const fake = git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit-tree",
+      replacedTree,
+      "-p",
+      req.baseline,
+      "-m",
+      "replacement",
+    );
+    git("replace", req.expectedHead, fake);
+    assert.equal(git("rev-parse", "HEAD"), req.expectedHead);
+    assert.equal(git("rev-parse", "HEAD^{tree}"), replacedTree);
+    await assert.rejects(runCodeValidation(req), /approved Git tree/);
+    assert.equal(verifyCodeValidation(req.evidenceDir, before.id, req), undefined);
   });
 });

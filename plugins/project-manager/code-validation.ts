@@ -82,15 +82,33 @@ const utf8 = (data: Buffer) => new TextDecoder("utf-8", { fatal: true }).decode(
 const gitEnv = () => ({
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
   GIT_OPTIONAL_LOCKS: "0",
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_ALLOW_PROTOCOL: "",
+  GIT_TERMINAL_PROMPT: "0",
 });
 function git(cwd: string, args: string[], limit = 4 * 1024 * 1024): Buffer {
-  return execFileSync("git", ["--no-pager", "-C", cwd, "-c", "core.fsmonitor=false", ...args], {
-    env: gitEnv(),
-    timeout: 15_000,
-    maxBuffer: limit,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  return execFileSync(
+    "git",
+    [
+      "--no-pager",
+      "--no-optional-locks",
+      "--no-replace-objects",
+      "-C",
+      cwd,
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.untrackedCache=false",
+      ...args,
+    ],
+    {
+      env: gitEnv(),
+      timeout: 15_000,
+      maxBuffer: limit,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
 }
 const gitText = (cwd: string, ...args: string[]) => utf8(git(cwd, args)).trim();
 function root(path: string) {
@@ -143,14 +161,29 @@ function snapshot(target: CodeValidationTarget): Snapshot {
   const head = gitText(checkout, "rev-parse", "--verify", "HEAD^{commit}");
   requireThat(head === target.expectedHead, "Integration HEAD does not match its approved commit");
   git(checkout, ["merge-base", "--is-ancestor", target.baseline, head]);
+  // git status may invoke configured clean drivers. Compare the index and actual file bytes instead.
   requireThat(
-    git(checkout, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]).length === 0,
-    "Integration checkout is not clean",
+    git(checkout, ["ls-files", "--others", "--exclude-standard", "-z"]).length === 0,
+    "Integration checkout contains untracked source",
   );
   const tree = gitText(checkout, "rev-parse", "HEAD^{tree}");
-  const entries = utf8(git(checkout, ["ls-tree", "-r", "-z", "HEAD"], 16 * 1024 * 1024))
+  const entries = utf8(git(checkout, ["ls-tree", "-r", "-z", tree], 16 * 1024 * 1024))
     .split("\0")
     .filter(Boolean);
+  const index = new Map<string, string>();
+  for (const entry of utf8(git(checkout, ["ls-files", "--stage", "-z"], 16 * 1024 * 1024))
+    .split("\0")
+    .filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    const [mode, oid, stage] = entry.slice(0, tab).split(" ");
+    const path = entry.slice(tab + 1);
+    requireThat(
+      tab >= 0 && stage === "0" && SHA.test(oid) && !index.has(path),
+      "Integration index contains unresolved or invalid entries",
+    );
+    index.set(path, mode + " " + oid);
+  }
+  requireThat(index.size === entries.length, "Integration index does not match the approved Git tree");
   const paths: string[] = [];
   const hash = createHash("sha256");
   let total = 0;
@@ -162,11 +195,16 @@ function snapshot(target: CodeValidationTarget): Snapshot {
       tab >= 0 && (info[0] === "100644" || info[0] === "100755") && info[1] === "blob" && SHA.test(info[2]),
       "Validation does not support symlink or submodule sources",
     );
+    requireThat(index.get(path) === info[0] + " " + info[2], "Integration index does not match the approved Git tree");
     const file = join(checkout, path);
     const stat = lstatSync(file);
     requireThat(
       stat.isFile() && !stat.isSymbolicLink() && contains(checkout, realpathSync(file)) && stat.size <= MAX_FILE,
       "Tracked source is not a bounded, local regular file",
+    );
+    requireThat(
+      process.platform === "win32" || !!(stat.mode & 0o100) === (info[0] === "100755"),
+      "Working executable mode does not match the approved Git tree",
     );
     const bytes = readBounded(file, MAX_FILE);
     requireThat(
