@@ -50,6 +50,7 @@ agent-autoloop project memory-audit <project>
 agent-autoloop project model-refresh <project>
 agent-autoloop project model-route <project> <task>
 agent-autoloop project model-policy <project> <owner-policy.json>
+agent-autoloop project idea-code-adopt <project> <owner-request.json>
 agent-autoloop project gmail <login|check|open|sync|watch> [参数]
 agent-autoloop project run <项目> [--watch|--tick]
 agent-autoloop project grant <项目> <入口>
@@ -305,6 +306,39 @@ export default async function projectCommand([action, id, extra, last]: string[]
     }
     if (action === "code-validate")
       return await (await import("./source-review-command.ts")).codeValidationCommand(project, root, extra, last, show);
+    if (action === "idea-code-adopt") {
+      if (!extra || last !== undefined) throw new Error(help);
+      const request = json(extra);
+      if (
+        !request ||
+        typeof request !== "object" ||
+        Array.isArray(request) ||
+        Object.keys(request).some((k) => !["id", "key", "sha256", "acknowledgePinnedWorkspace"].includes(k)) ||
+        typeof request.id !== "string" ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,119}$/.test(request.id) ||
+        typeof request.key !== "string" ||
+        !/^@idea:[1-9][0-9]*$/.test(request.key) ||
+        typeof request.sha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(request.sha256) ||
+        request.acknowledgePinnedWorkspace !== true
+      )
+        throw new Error(
+          "Supply an owner-authored request with a stable id, exact idea key and proposal SHA-256, and acknowledgePinnedWorkspace:true. This grants one new editing task in the existing pinned Git repository only.",
+        );
+      // Local private-project command, not an entry token, prompt, Gmail reply or worker tool.
+      // Derive its authority from the original start record, never an identity asserted in the JSON.
+      const start = state.inputs.filter((input) => input.kind === "start");
+      if (start.length !== 1 || start[0].actor !== localActor())
+        throw new Error("Only the original local project creator may grant a new coding task");
+      return show(
+        project.adoptCodingIdea(
+          { entry: start[0].entry, actor: localActor(), id: request.id },
+          request.key,
+          request.sha256,
+          true,
+        ),
+      );
+    }
     if (action === "status")
       return show({ ...state, progress: summarize(state, root), ownerAction: combinedValidationAction(id, state) });
     if (action === "progress") return show(summarize(state, root));
