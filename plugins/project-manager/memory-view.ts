@@ -2,8 +2,13 @@
 // model receipts, conversations, filesystem locators or private input. Snapshots are derived caches, not audit events.
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { MAX_MEMORY_CLAIMS, verifyMemoryClaim, type MemoryClaim } from "./memory-claims.ts";
 
-export type MemorySharing = { enabled: true; readers?: Record<string, { tasks: string[]; source?: true }> };
+export type MemorySharing = {
+  enabled: true;
+  readers?: Record<string, { tasks: string[]; source?: true }>;
+  summaries?: true;
+};
 type MemoryConfig = { tasks: readonly { id: string }[]; memorySharing?: unknown };
 const ID = /^[a-z][a-z0-9-]{0,47}$/;
 const FILE = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
@@ -20,6 +25,8 @@ const SECTION_BYTES = { tasks: 24_000, attempts: 10_000, incidents: 8_000, decis
 const IDEA_LIMIT = 128;
 const IDEA_BYTES = 8_000;
 const IDEA_AFFECTED_LIMIT = 32;
+const TAKEAWAY_LIMIT = 32;
+const TAKEAWAY_BYTES = 8_000;
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const own = Object.hasOwn;
@@ -36,8 +43,9 @@ export function validateMemorySharing(config: MemoryConfig): void {
     plainRecord(policy) &&
       own(policy, "enabled") &&
       policy.enabled === true &&
-      Object.keys(policy).every((k) => k === "enabled" || k === "readers"),
-    "Memory sharing requires explicit owner policy {enabled:true, readers?...}",
+      Object.keys(policy).every((k) => k === "enabled" || k === "readers" || k === "summaries") &&
+      (!own(policy, "summaries") || policy.summaries === true),
+    "Memory sharing requires explicit owner policy {enabled:true, readers?..., summaries?:true}",
   );
   const ids = new Set(config.tasks.map((t) => t.id));
   required(
@@ -109,6 +117,8 @@ type AttemptView = {
   finished?: string;
   launch?: string;
   result?: { outcome?: string };
+  artifact?: Record<string, string>;
+  memoryClaims?: readonly MemoryClaim[];
   sourceSha256?: string;
   reviewEvidence?: readonly unknown[];
   codeReviewBinding?: string;
@@ -211,6 +221,14 @@ type MemoryArtifact = MemoryArtifactDescriptor & {
   /** Source snapshot identity, not a digest of the rendered virtual summary. */
   sourceSnapshotSha256?: string;
 };
+/** Literal accepted-artifact excerpt; the project's output checks do not prove its substantive truth. */
+type MemoryTakeaway = MemoryClaim & {
+  kind: "accepted-artifact-excerpt";
+  task: string;
+  version: number;
+  producerVersion: number;
+  run: number;
+};
 type MemoryContent = {
   project: { goal: Objective; acceptance: Objective; status: string; manager?: string; reviewer?: string };
   verification: {
@@ -230,8 +248,11 @@ type MemoryContent = {
   /** Present only when the project actually has idea records; old no-idea snapshots remain byte-compatible. */
   ideas?: MemoryIdea[];
   artifacts: MemoryArtifact[];
+  /** Only present under explicit project-wide owner opt-in; historical no-flag snapshots stay byte-compatible. */
+  takeaways?: MemoryTakeaway[];
   omitted: Record<keyof typeof SECTION_LIMIT | "dependencies" | "historicalAttempts" | "unindexedArtifacts", number> & {
     ideas?: number;
+    takeaways?: number;
   };
 };
 export type ProjectMemory = MemoryContent & { format: typeof FORMAT; revision: string; updatedAt: string | null };
@@ -346,6 +367,18 @@ function taskStatus(task: TaskView, current?: AttemptView) {
 export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceIndex): ProjectMemory | undefined {
   if (state.config.memorySharing === undefined) return;
   validateMemorySharing(state.config);
+  const summaries =
+    own(state.config.memorySharing as MemorySharing, "summaries") &&
+    (state.config.memorySharing as MemorySharing).summaries === true;
+  // Count candidates before projection, including malformed, historical or otherwise unverifiable ones. No-flag
+  // projects never read claims or change their existing snapshot contents/revision.
+  const countClaims = summaries
+    ? state.attempts.reduce(
+        (n, a) => n + (Array.isArray(a.memoryClaims) ? a.memoryClaims.length : a.memoryClaims === undefined ? 0 : 1),
+        0,
+      )
+    : 0;
+  const metadataLimit = MEMORY_BYTES - 1024 - (countClaims ? TAKEAWAY_BYTES : 0);
   const known = new Set(state.config.tasks.map((task) => task.id));
   const tasks = state.tasks.filter((t) => known.has(t.id) && positive(t.version));
   const attemptsByRun = new Map<number, AttemptView | null>();
@@ -461,6 +494,28 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
     },
   };
   const sizes = { tasks: 0, attempts: 0, incidents: 0, decisions: 0, artifacts: 0 };
+  if (summaries) {
+    content.takeaways = [];
+    content.omitted.takeaways = countClaims;
+  }
+  let takeawaySize = 0;
+  const publishedClaims = new Set<string>();
+  function appendTakeaway(entry: MemoryTakeaway) {
+    const target = content.takeaways;
+    if (!target || target.length >= TAKEAWAY_LIMIT) return;
+    const identity = `${entry.run}\0${entry.artifact}\0${entry.quoteHash}`;
+    if (publishedClaims.has(identity)) return;
+    const size = byteSize(entry) + 1;
+    if (takeawaySize + size > TAKEAWAY_BYTES) return;
+    target.push(entry);
+    if (byteSize(content) > MEMORY_BYTES - 1024) {
+      target.pop();
+      return;
+    }
+    takeawaySize += size;
+    publishedClaims.add(identity);
+    content.omitted.takeaways = (content.omitted.takeaways ?? 0) - 1;
+  }
   function append<K extends keyof typeof SECTION_LIMIT>(section: K, entry: MemoryContent[K][number]) {
     const target = content[section] as MemoryContent[K][number][];
     const size = byteSize(entry) + 1;
@@ -470,7 +525,7 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
     }
     target.push(entry);
     // Reserve space for the envelope and growing omission counters. Never slice serialised JSON.
-    if (byteSize(content) <= MEMORY_BYTES - 1024) {
+    if (byteSize(content) <= metadataLimit + takeawaySize) {
       sizes[section] += size;
       return true;
     }
@@ -492,7 +547,7 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
         continue;
       }
       content.ideas.push(idea);
-      if (byteSize(content) > MEMORY_BYTES - 1024) {
+      if (byteSize(content) > metadataLimit) {
         content.ideas.pop();
         content.omitted.ideas++;
         continue;
@@ -652,6 +707,35 @@ export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceInd
         bytes: d.bytes,
         run: a.run,
       });
+      // The exact current descriptor above establishes the unique origin, including legitimate older text reuse.
+      // Also require the original receipt bytes so a forged callback cannot lend its identity to another file.
+      if (
+        summaries &&
+        a.artifact &&
+        own(a.artifact, name) &&
+        a.artifact[name] === text &&
+        Array.isArray(a.memoryClaims) &&
+        a.memoryClaims.length <= MAX_MEMORY_CLAIMS
+      ) {
+        const unique = new Set<string>();
+        const verified = a.memoryClaims
+          .flatMap((claim) => {
+            const checked = verifyMemoryClaim(claim, name, text);
+            if (!checked || checked.artifactSha256 !== d.sha256 || unique.has(checked.quoteHash)) return [];
+            unique.add(checked.quoteHash);
+            return [checked];
+          })
+          .sort((x, y) => order(x.quoteHash, y.quoteHash));
+        for (const checked of verified)
+          appendTakeaway({
+            kind: "accepted-artifact-excerpt",
+            task: task.id,
+            version: task.version,
+            producerVersion: a.version,
+            run: a.run,
+            ...checked,
+          });
+      }
     }
     if (sourceTasks.has(task.id)) {
       const source = sourceDescriptors.get(task.id);
