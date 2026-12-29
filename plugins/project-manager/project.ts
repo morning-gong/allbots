@@ -429,7 +429,7 @@ function currentSuggestions(s: State, task: string, version: number) {
       !["dismissed", "stale", "applied"].includes(i.status),
   );
 }
-function appendTask(s: State, task: Task, routeId: string, reason: string) {
+function validateTaskAppend(s: State, task: Task, routeId: string): Route {
   requireThat(!s.config.direct && s.status !== "planning", "Cannot add tasks before planning or in direct mode");
   if (s.planningCaps)
     requireThat(
@@ -440,6 +440,10 @@ function appendTask(s: State, task: Task, routeId: string, reason: string) {
   requireThat(selected.id !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
   requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
   checkConfig({ ...s.config, tasks: [...s.tasks, task] });
+  return selected;
+}
+function appendTask(s: State, task: Task, routeId: string, reason: string) {
+  const selected = validateTaskAppend(s, task, routeId);
   s.config.tasks.push(task);
   s.tasks.push({
     ...task,
@@ -2220,6 +2224,10 @@ export class Project {
               proposal.advice.options.every((o) => !["dismiss", "adopt"].includes(o.id)),
             "Conflict alternative IDs cannot use reserved decisions",
           );
+          // Pure advice checks are necessary but not sufficient: the complete owner configuration can impose
+          // additional constraints (e.g. shared-memory limits). Reject such a proposal before applying anything,
+          // while settling the manager's authoritative terminal receipt exactly once.
+          if (proposal.advice.action === "add") validateTaskAppend(s, proposal.advice.newTask, proposal.advice.route);
         } catch {
           item.status = "failed";
           item.detail = "Invalid or unauthorized manager advice; no task or authority changed.";
