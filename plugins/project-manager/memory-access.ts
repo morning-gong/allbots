@@ -307,7 +307,9 @@ function scopes(root: string, state: MemoryAccessState): Scope[] {
       }),
     );
     const declared =
-      policy.checkpointPublishers && Object.hasOwn(policy.checkpointPublishers, attempt.task)
+      Object.hasOwn(policy, "checkpointPublishers") &&
+      policy.checkpointPublishers &&
+      Object.hasOwn(policy.checkpointPublishers, attempt.task)
         ? policy.checkpointPublishers[attempt.task]
         : undefined;
     const publishNames =
@@ -325,7 +327,12 @@ function scopes(root: string, state: MemoryAccessState): Scope[] {
       publishHash: checkpointHash({ format: "allbots-memory-publish-v1", scopeHash }),
       allowed: new Set(allowed),
       source: rule?.source === true,
-      checkpoints: rule?.checkpoints === true,
+      checkpoints:
+        !!rule &&
+        Object.hasOwn(policy, "readers") &&
+        Object.hasOwn(rule, "checkpoints") &&
+        Object.hasOwn(rule, "tasks") &&
+        rule.checkpoints === true,
       publishNames: new Set(publishNames),
     });
   }
@@ -672,6 +679,14 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
   const insert = db.prepare(
     "INSERT OR IGNORE INTO reads (readerRun,readerTask,readerVersion,readerRoute,idHash,scopeHash,requestHash,kind,targetTask,targetRun,targetVersion,targetName,requestedRevision,requestedSha256,resultRevision,resultSha256,resultBytes,responseSha256,state,status,at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM reads WHERE readerRun=?) < ?",
   );
+  // The publication's intent and its receipt are separate facts. The same durable read/write ID slot is
+  // reserved before invoking any effectful callback; a successful receipt can settle it only once.
+  // The Project store owns crash-safe publication idempotence. An unconfirmed transport acknowledgement
+  // may be retried with the exact same scope/body, but must never erase a confirmed descriptor.
+  const settlePublication = db.prepare(
+    "UPDATE reads SET resultRevision=?,resultSha256=?,resultBytes=?,responseSha256=?,state=?,status=? " +
+      "WHERE readerRun=? AND idHash=? AND scopeHash=? AND requestHash=? AND kind='checkpoint-publish' AND resultRevision IS NULL",
+  );
   const find = (run: number, idHash: string) => byId.get(run, idHash) as unknown as MemoryAuditRecord | undefined;
   function record(scope: Scope, req: Request, idHash: string, requestHash: string, outcome: Outcome) {
     const success = outcome.state === "ok" && "data" in outcome ? outcome : undefined;
@@ -691,7 +706,11 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       own ? scope.version : namedRequest(req) || checkpointRequest(req) ? req.version : null,
       named || req.kind === "checkpoint-publish" ? req.name : null,
       req.kind === "snapshot" ? (req.revision ?? null) : req.kind === "checkpoint" ? req.checkpointId : null,
-      named ? (req.expectedSha256 ?? null) : null,
+      named
+        ? (req.expectedSha256 ?? null)
+        : req.kind === "checkpoint-publish" && req.text.isWellFormed()
+          ? digest(req.text)
+          : null,
       success?.revision ?? null,
       success?.sha256 ?? null,
       success?.bytes ?? null,
@@ -978,6 +997,104 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       return callbackFailure(error);
     }
   }
+  async function handlePublication(
+    res: ServerResponse,
+    token: string,
+    scope: Scope,
+    input: PublishRequest,
+    idHash: string,
+    requestHash: string,
+  ) {
+    // The insert is one atomic SQLite statement, including the per-run quota. A simultaneous ordinary
+    // read may win the same ID before this write, but in that case the effectful store is *never* called.
+    const claimed =
+      find(scope.run, idHash) ?? record(scope, input, idHash, requestHash, failure(202, "pending-publication"));
+    if (!claimed) return respond(res, 429, { ok: false, error: "request-limit" });
+    if (
+      claimed.kind !== "checkpoint-publish" ||
+      claimed.scopeHash !== scope.publishHash ||
+      claimed.requestHash !== requestHash
+    )
+      return respond(res, 409, { ok: false, error: "request-id-conflict" });
+    // A verified receipt whose original response was denied must not be reissued as a successful read.
+    if (claimed.resultRevision !== null && claimed.state !== "ok")
+      return respond(res, claimed.status, {
+        ok: false,
+        error: claimed.status === 401 ? "unauthorized" : "committed-but-denied",
+      });
+
+    let result: Outcome;
+    let before: MemoryAccessState | undefined;
+    try {
+      before = callbacks.state();
+      const current = authenticate(token, before, true);
+      result =
+        !current || current.publishHash !== scope.publishHash
+          ? failure(401, "unauthorized")
+          : await fetchData(input, before, current, claimed);
+    } catch {
+      result = failure(500, "unavailable");
+    }
+    // A process/service shutdown may occur after the Project store commits but before acknowledgement.
+    // The durable pending row remains; an exact retry through a new listener reconciles the same store receipt.
+    if (closed) return;
+    const receipt = result.state === "ok" && "data" in result ? result : undefined;
+    let denial: Failure | undefined;
+    if (closing) denial = failure(503, "closed");
+    else {
+      try {
+        const after = callbacks.state();
+        const still = authenticate(token, after, true);
+        if (!still || still.publishHash !== scope.publishHash) denial = failure(401, "unauthorized");
+        else if (
+          receipt &&
+          ((before && containsGrant(stableJson(receipt.data), before)) ||
+            containsGrant(stableJson(receipt.data), after))
+        )
+          denial = failure(403, "forbidden");
+      } catch {
+        denial = failure(500, "unavailable");
+      }
+    }
+    // Preserve the verified publication metadata even when its response is now forbidden. A false or
+    // incomplete callback result cannot prove nonpublication, so an exact retry may still reconcile it.
+    // A concurrent exact callback that has already settled a receipt wins; later errors cannot wipe it.
+    settlePublication.run(
+      receipt?.revision ?? null,
+      receipt?.sha256 ?? null,
+      receipt?.bytes ?? null,
+      receipt?.responseSha256 ?? null,
+      receipt ? (denial ? "committed-but-denied" : "ok") : "publication-unconfirmed",
+      denial?.status ?? result.status,
+      scope.run,
+      idHash,
+      scope.publishHash,
+      requestHash,
+    );
+    if (denial) return respond(res, denial.status, outBody(denial));
+    if (!receipt) return respond(res, result.status, outBody(result));
+    const settled = find(scope.run, idHash);
+    if (
+      !settled ||
+      settled.scopeHash !== scope.publishHash ||
+      settled.requestHash !== requestHash ||
+      settled.kind !== "checkpoint-publish"
+    )
+      return respond(res, 409, { ok: false, error: "request-id-conflict" });
+    if (settled.state !== "ok")
+      return respond(res, settled.status, {
+        ok: false,
+        error: settled.status === 401 ? "unauthorized" : "committed-but-denied",
+      });
+    if (
+      settled.resultRevision !== receipt.revision ||
+      settled.resultSha256 !== receipt.sha256 ||
+      settled.resultBytes !== receipt.bytes ||
+      settled.responseSha256 !== receipt.responseSha256
+    )
+      return respond(res, 409, { ok: false, error: "stale-read" });
+    respond(res, receipt.status, outBody(receipt));
+  }
   async function handle(req: IncomingMessage, res: ServerResponse) {
     if (closing) {
       respond(res, 503, { ok: false, error: "closed" });
@@ -1047,6 +1164,9 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     }
     const idHash = digest(input.id),
       requestHash = digest(normalized);
+    // Unlike read callbacks, a publication can mutate the durable Project store. Reserve its exact
+    // shared request ID slot before that callback, even if an earlier service died mid-acknowledgement.
+    if (input.kind === "checkpoint-publish") return handlePublication(res, token, scope, input, idHash, requestHash);
     const auditScope = publishing ? scope.publishHash : scope.hash;
     const original = find(scope.run, idHash);
     if (original && (original.scopeHash !== auditScope || original.requestHash !== requestHash)) {
