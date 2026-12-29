@@ -158,6 +158,8 @@ test("integration proof ignores Git replacement objects and never invokes an aut
     const before = await runCodeValidation(req);
     assert.equal(before.passed, true, before.reason ?? "Clean source with a configured filter should validate");
     assert.ok(verifyCodeValidation(req.evidenceDir, before.id, req));
+    // Remove the filter so the replace-object attack is independently observable.
+    git("config", "--local", "--remove-section", "filter.allbots-validation-tripwire");
 
     // Construct a replacement commit with the same legitimate parent but unapproved source.
     // The index is set to its tree while the checkout HEAD still names the approved commit.
@@ -182,6 +184,7 @@ test("integration proof ignores Git replacement objects and never invokes an aut
     git("replace", req.expectedHead, fake);
     assert.equal(git("rev-parse", "HEAD"), req.expectedHead);
     assert.equal(git("rev-parse", "HEAD^{tree}"), replacedTree);
+    assert.equal(git("status", "--porcelain"), "");
     await assert.rejects(runCodeValidation(req), /approved Git tree/);
     assert.equal(verifyCodeValidation(req.evidenceDir, before.id, req), undefined);
   });
