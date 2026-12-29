@@ -1,18 +1,25 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { Project } from "../plugins/project-manager/project.ts";
+import { evidenceIndex } from "../plugins/project-manager/memory-evidence.ts";
 import {
-  buildProjectMemory,
+  buildProjectMemory as buildUnindexedMemory,
   listProjectMemoryRevisions,
   memoryGrant,
   readProjectMemory,
-  storeProjectMemory,
+  storeProjectMemory as storeUnindexedMemory,
   validateMemorySharing,
   MEMORY_BYTES,
   MEMORY_HISTORY,
   MEMORY_TASK_LIMIT,
   type MemoryState,
+  type MemoryEvidenceIndex,
+  type MemoryArtifactDescriptor,
 } from "../plugins/project-manager/memory-view.ts";
 
 const digest = (v: string) => createHash("sha256").update(v).digest("hex");
@@ -21,6 +28,41 @@ const at = "2026-12-01T01:00:00.000Z",
 const raw = "secret-value-that-must-not-appear"; // inert fixture, never a real credential
 const path = "C:\\private\\unshared\\source.mjs";
 const accepted = "complete private artifact body with " + raw;
+// The pure unit fixture has deliberately small synthetic attempts; supply known metadata without importing
+// production resolver state into its structural fixture. The integration test below uses the actual resolver.
+const fixtureIndex =
+  (state: MemoryState): MemoryEvidenceIndex =>
+  (id) => {
+    const task = state.tasks.find((t) => t.id === id);
+    if (!task?.accepted || task.cancelled) return [];
+    const a = state.attempts.findLast(
+      (a) => a.task === id && a.version === task.version && a.result?.outcome === "done",
+    );
+    if (!a) return [];
+    const list: MemoryArtifactDescriptor[] = Object.entries(task.accepted).map(([name, text]) => ({
+      kind: "artifact",
+      task: id,
+      version: task.version,
+      producerVersion: a.version,
+      run: a.run,
+      name,
+      sha256: digest(text),
+      bytes: Buffer.byteLength(text),
+    }));
+    if (a.sourceSha256 && a.run === task.acceptedRun)
+      list.push({
+        kind: "source",
+        task: id,
+        version: task.version,
+        producerVersion: a.version,
+        run: a.run,
+        name: "@source/run-" + a.run,
+      });
+    return list;
+  };
+const buildProjectMemory = (state: MemoryState) => buildUnindexedMemory(state, fixtureIndex(state));
+const storeProjectMemory = (db: DatabaseSync, state: MemoryState) =>
+  storeUnindexedMemory(db, state, fixtureIndex(state));
 const fixture = () => ({
   config: {
     tasks: [{ id: "build" }, { id: "compare" }],
@@ -298,6 +340,7 @@ test("safe projection retains coding/approval/incident metadata and exact artifa
       kind: "artifact",
       task: "build",
       version: 2,
+      producerVersion: 2,
       name: "answer.txt",
       sha256: digest(accepted),
       bytes: Buffer.byteLength(accepted),
@@ -306,7 +349,15 @@ test("safe projection retains coding/approval/incident metadata and exact artifa
   );
   assert.deepEqual(
     view.artifacts.find((a) => a.kind === "source"),
-    { kind: "source", task: "build", version: 2, name: "@source/run-3", sha256: "b".repeat(64), run: 3 },
+    {
+      kind: "source",
+      task: "build",
+      version: 2,
+      producerVersion: 2,
+      name: "@source/run-3",
+      sourceSnapshotSha256: "b".repeat(64),
+      run: 3,
+    },
   );
   const json = JSON.stringify(view);
   for (const withheld of [
@@ -327,6 +378,96 @@ test("safe projection retains coding/approval/incident metadata and exact artifa
   assert.ok(!json.includes(accepted));
   assert.equal(view.updatedAt, later);
   assert.match(view.revision, /^[a-f0-9]{64}$/);
+});
+
+test("missing, ambiguous or stale descriptors never produce readable evidence addresses or misleading source hashes", () => {
+  const state = fixture();
+  const absent = buildUnindexedMemory(state)!;
+  assert.deepEqual(absent.artifacts, []);
+  assert.equal(absent.omitted.artifacts, 3);
+  assert.equal(absent.omitted.unindexedArtifacts, 3);
+  assert.equal(absent.tasks[0].acceptedRun, undefined);
+  const valid = fixtureIndex(state);
+  const misbound = buildUnindexedMemory(state, (id) => {
+    if (id !== "build") return [];
+    return valid(id).flatMap((d) =>
+      d.kind === "source" ? [{ ...d, run: 2 }] : d.name === "answer.txt" ? [{ ...d, run: 2 }] : [d, { ...d }],
+    );
+  })!;
+  assert.deepEqual(misbound.artifacts, []);
+  assert.equal(misbound.omitted.unindexedArtifacts, 3);
+  const source = buildProjectMemory(state)!.artifacts.find((d) => d.kind === "source")!;
+  assert.equal(source.sha256, undefined, "the rendered virtual summary has a different, unmeasured content SHA");
+  assert.equal(source.sourceSnapshotSha256, "b".repeat(64));
+});
+
+test("the real project evidence index pins separate text-reuse producers across revisions and omits unreadable names", () => {
+  const root = mkdtempSync(join(tmpdir(), "memory-view-producer-"));
+  const project = new Project(root);
+  const owner = { entry: "owner", actor: "owner", id: "start" };
+  const outputs = [
+    { name: "a.txt", equals: "alpha" },
+    { name: "b.txt", equals: "beta" },
+    { name: "secrets.txt", equals: "hidden" },
+  ];
+  try {
+    project.create(
+      {
+        goal: "Deliver verified files",
+        inputs: "private owner messages",
+        acceptance: "complete text",
+        manager: "a",
+        routes: [{ id: "a", app: "Offline fixture", use: "command", pool: "p", command: ["never-run"] }],
+        pools: { p: 8 },
+        entries: ["owner"],
+        direct: true,
+        humanAcceptance: true,
+        tasks: [
+          { id: "task", goal: "Write files", input: "", dependencies: [], outputs, allowedRoutes: ["a"], maxCalls: 4 },
+        ],
+      },
+      owner,
+    );
+    const first = project.claim()!;
+    project.receive(
+      first.run,
+      { outcome: "done" },
+      { artifact: { "a.txt": "alpha", "secrets.txt": "hidden" } },
+      "started",
+    );
+    project.control({ ...owner, id: "retry" }, "task", "retry", { route: "a", change: "complete remaining text" });
+    const second = project.claim()!;
+    project.receive(second.run, { outcome: "done" }, { artifact: { "b.txt": "beta" } }, "started");
+    const make = () => {
+      const state = project.state();
+      return buildUnindexedMemory({ ...state, config: { ...state.config, memorySharing: { enabled: true } } }, (id) =>
+        evidenceIndex(state, id),
+      )!;
+    };
+    const before = make();
+    assert.deepEqual(
+      before.artifacts.map((d) => [d.name, d.run, d.version, d.producerVersion]),
+      [
+        ["a.txt", first.run, 1, 1],
+        ["b.txt", second.run, 1, 1],
+      ],
+    );
+    assert.equal(before.omitted.unindexedArtifacts, 1);
+    assert.ok(!JSON.stringify(before).includes("secrets.txt"));
+    project.update({ ...owner, id: "revise" }, "task", 1, { goal: "new wording", outputs });
+    const after = make();
+    assert.deepEqual(
+      after.artifacts.map((d) => [d.name, d.run, d.version, d.producerVersion]),
+      [
+        ["a.txt", first.run, 2, 1],
+        ["b.txt", second.run, 2, 1],
+      ],
+    );
+    assert.notEqual(after.revision, before.revision);
+  } finally {
+    project.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("objective text fails closed on path, credential and private transcript patterns before clipping", () => {

@@ -167,14 +167,21 @@ type MemoryIncident = {
   at?: string;
 };
 type MemoryDecision = { id: number; task: string; kind: string; status: string };
-type MemoryArtifact = {
+/** A proven descriptor from the existing, authoritative memory-evidence index. No raw text is accepted here. */
+export type MemoryArtifactDescriptor = {
   kind: "artifact" | "source";
   task: string;
   version: number;
+  producerVersion: number;
   name: string;
-  sha256: string;
+  sha256?: string;
   bytes?: number;
-  run?: number;
+  run: number;
+};
+export type MemoryEvidenceIndex = (task: string) => readonly MemoryArtifactDescriptor[];
+type MemoryArtifact = MemoryArtifactDescriptor & {
+  /** Source snapshot identity, not a digest of the rendered virtual summary. */
+  sourceSnapshotSha256?: string;
 };
 type MemoryContent = {
   project: { goal: Objective; acceptance: Objective; status: string; manager?: string; reviewer?: string };
@@ -193,7 +200,7 @@ type MemoryContent = {
   incidents: MemoryIncident[];
   decisions: MemoryDecision[];
   artifacts: MemoryArtifact[];
-  omitted: Record<keyof typeof SECTION_LIMIT | "dependencies" | "historicalAttempts", number>;
+  omitted: Record<keyof typeof SECTION_LIMIT | "dependencies" | "historicalAttempts" | "unindexedArtifacts", number>;
 };
 export type ProjectMemory = MemoryContent & { format: typeof FORMAT; revision: string; updatedAt: string | null };
 
@@ -285,7 +292,7 @@ function taskStatus(task: TaskView, current?: AttemptView) {
 
 // Mutable source state stays outside the returned view. Bounded sections contain only short owner objectives,
 // enums, stable IDs, counters, and immutable index digests. Each section's omitted count is explicit.
-export function buildProjectMemory(state: MemoryState): ProjectMemory | undefined {
+export function buildProjectMemory(state: MemoryState, index?: MemoryEvidenceIndex): ProjectMemory | undefined {
   if (state.config.memorySharing === undefined) return;
   validateMemorySharing(state.config);
   const known = new Set(state.config.tasks.map((task) => task.id));
@@ -351,6 +358,7 @@ export function buildProjectMemory(state: MemoryState): ProjectMemory | undefine
       artifacts: 0,
       dependencies: 0,
       historicalAttempts: ignoredHistory,
+      unindexedArtifacts: 0,
     },
   };
   const sizes = { tasks: 0, attempts: 0, incidents: 0, decisions: 0, artifacts: 0 };
@@ -373,20 +381,62 @@ export function buildProjectMemory(state: MemoryState): ProjectMemory | undefine
   }
   const currentTasks = [...tasks].sort((a, b) => order(a.id, b.id));
   const sourceTasks = new Set(state.config.workspace?.tasks ?? []);
-  const acceptedSource = (task: TaskView) =>
-    sourceTasks.has(task.id) && task.accepted && !task.cancelled && positive(task.acceptedRun)
-      ? state.attempts.find(
-          (a) =>
-            a.run === task.acceptedRun &&
-            a.task === task.id &&
-            a.version === task.version &&
-            a.status === "done" &&
-            a.result?.outcome === "done",
-        )
-      : undefined;
+  // The project evidence resolver owns provenance, dependency and regeneration checks. The pure view may not infer
+  // a producer just from a byte match or assume every ordinary reused output came from the task's acceptedRun.
+  // A caller without an index gets explicit omissions, not candidate evidence from an unchecked raw receipt.
+  const attemptsByRun = new Map<number, AttemptView | null>();
+  for (const attempt of state.attempts) attemptsByRun.set(attempt.run, attemptsByRun.has(attempt.run) ? null : attempt);
+  const descriptors = new Map<string, readonly MemoryArtifactDescriptor[]>();
+  const sourceDescriptors = new Map<string, MemoryArtifact>();
+  const producer = (task: TaskView, descriptor: MemoryArtifactDescriptor) => {
+    if (
+      descriptor.task !== task.id ||
+      descriptor.version !== task.version ||
+      !positive(descriptor.run) ||
+      !positive(descriptor.producerVersion) ||
+      descriptor.producerVersion > task.version
+    )
+      return;
+    const attempt = attemptsByRun.get(descriptor.run);
+    if (
+      attempt &&
+      attempt.task === task.id &&
+      attempt.version === descriptor.producerVersion &&
+      attempt.status === "done" &&
+      attempt.result?.outcome === "done" &&
+      attempt.launch !== "not-started"
+    )
+      return attempt;
+  };
+  for (const task of currentTasks) {
+    if (!task.accepted || task.cancelled || task.problem) continue;
+    let supplied: readonly MemoryArtifactDescriptor[] = [];
+    try {
+      supplied = index?.(task.id) ?? [];
+    } catch {
+      // Index failures cannot make any evidence addressable or block the authoritative project mutation.
+    }
+    descriptors.set(task.id, supplied);
+    if (!sourceTasks.has(task.id) || !positive(task.acceptedRun)) continue;
+    const sources = supplied.filter((d) => d.kind === "source");
+    if (sources.length !== 1) continue;
+    const d = sources[0];
+    const a = producer(task, d);
+    const digest = safeHash(a?.sourceSha256);
+    if (a && digest && a.run === task.acceptedRun && a.version === task.version && d.name === "@source/run-" + a.run)
+      sourceDescriptors.set(task.id, {
+        kind: "source",
+        task: task.id,
+        version: task.version,
+        producerVersion: a.version,
+        name: d.name,
+        run: a.run,
+        sourceSnapshotSha256: digest,
+      });
+  }
   for (const task of currentTasks) {
     const current = latest.get(task.id);
-    const source = acceptedSource(task);
+    const source = sourceDescriptors.get(task.id);
     const dependencies = [...new Set(task.dependencies.filter((id) => known.has(id)))].sort(order);
     const omittedDependencies = dependencies.length - Math.min(32, dependencies.length);
     const kept = append("tasks", {
@@ -398,8 +448,8 @@ export function buildProjectMemory(state: MemoryState): ProjectMemory | undefine
       dependencies: dependencies.slice(0, 32),
       omittedDependencies,
       status: taskStatus(task, current),
-      acceptedRun: positive(task.acceptedRun) && task.accepted && !task.cancelled ? task.acceptedRun : undefined,
-      sourceVersion: safeHash(source?.sourceSha256),
+      acceptedRun: source?.run,
+      sourceVersion: source?.sourceSnapshotSha256,
     });
     content.omitted.dependencies += kept ? omittedDependencies : dependencies.length;
   }
@@ -450,32 +500,39 @@ export function buildProjectMemory(state: MemoryState): ProjectMemory | undefine
   for (const task of currentTasks) {
     if (!task.accepted || task.cancelled) continue;
     const outputs = new Set(task.outputs?.map((o) => o.name) ?? []);
+    const supplied = descriptors.get(task.id) ?? [];
+    const omitUnindexed = () => {
+      content.omitted.artifacts++;
+      content.omitted.unindexedArtifacts++;
+    };
     for (const [name, text] of Object.entries(task.accepted).sort(([a], [b]) => order(a, b))) {
       if (!FILE.test(name) || !outputs.has(name) || typeof text !== "string") {
-        content.omitted.artifacts++;
+        omitUnindexed();
+        continue;
+      }
+      const candidates = supplied.filter((d) => d.kind === "artifact" && d.name === name);
+      const d = candidates.length === 1 ? candidates[0] : undefined;
+      const a = d && producer(task, d);
+      if (!d || !a || !safeHash(d.sha256) || d.bytes !== bytes(text) || d.sha256 !== hash(text)) {
+        omitUnindexed();
         continue;
       }
       append("artifacts", {
         kind: "artifact",
         task: task.id,
         version: task.version,
+        producerVersion: a.version,
         name,
-        sha256: hash(text),
-        bytes: bytes(text),
-        run: positive(task.acceptedRun) ? task.acceptedRun : undefined,
+        sha256: d.sha256,
+        bytes: d.bytes,
+        run: a.run,
       });
     }
-    const source = acceptedSource(task),
-      digest = safeHash(source?.sourceSha256);
-    if (source && digest)
-      append("artifacts", {
-        kind: "source",
-        task: task.id,
-        version: task.version,
-        name: "@source/run-" + source.run,
-        sha256: digest,
-        run: source.run,
-      });
+    if (sourceTasks.has(task.id)) {
+      const source = sourceDescriptors.get(task.id);
+      if (source) append("artifacts", source);
+      else omitUnindexed();
+    }
   }
   const result: ProjectMemory = {
     format: FORMAT,
@@ -511,8 +568,12 @@ function readStored(row: Stored | undefined): ProjectMemory | undefined {
 }
 
 /** Called inside the project mutation transaction. Only explicitly opted-in projects create this table. */
-export function storeProjectMemory(db: DatabaseSync, state: MemoryState): ProjectMemory | undefined {
-  const memory = buildProjectMemory(state);
+export function storeProjectMemory(
+  db: DatabaseSync,
+  state: MemoryState,
+  index?: MemoryEvidenceIndex,
+): ProjectMemory | undefined {
+  const memory = buildProjectMemory(state, index);
   if (!memory) return;
   db.exec(
     "CREATE TABLE IF NOT EXISTS " +
