@@ -18,7 +18,13 @@ import {
   planGoal,
   readApprovedPlanning,
 } from "./goal-proposal.ts";
-import { capability, resolveRoutes, scheduler } from "./run.ts";
+import {
+  capability,
+  resolveRoutes,
+  scheduler,
+  probeRoutingCapabilities,
+  routingCapabilitiesFromChecks,
+} from "./run.ts";
 import { catalog } from "../workbuddy/agent.ts";
 import { listProjectMemoryRevisions, readProjectMemory, type MemorySharing } from "./memory-view.ts";
 import { readMemoryAudit } from "./memory-access.ts";
@@ -41,6 +47,9 @@ agent-autoloop project memory-history <project>
 agent-autoloop project memory-enable <project> <owner-policy.json>
 agent-autoloop project memory-disable <project>
 agent-autoloop project memory-audit <project>
+agent-autoloop project model-refresh <project>
+agent-autoloop project model-route <project> <task>
+agent-autoloop project model-policy <project> <owner-policy.json>
 agent-autoloop project gmail <login|check|open|sync|watch> [参数]
 agent-autoloop project run <项目> [--watch|--tick]
 agent-autoloop project grant <项目> <入口>
@@ -64,6 +73,16 @@ function keyFor(root: string, entry: string) {
 }
 
 const show = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+
+async function refreshRouting(project: Project) {
+  const state = project.state();
+  const reports = await probeRoutingCapabilities(state.config);
+  project.registerRoutingCapabilities(
+    { entry: state.config.entries[0], actor: localActor(), id: randomUUID() },
+    reports,
+  );
+  return reports.map(({ route, ...report }) => ({ route: route.id, ...report }));
+}
 
 function combinedValidationAction(id: string, state: ReturnType<Project["state"]>) {
   if (state.codeReviewGate?.status !== "awaiting-owner-combined-validation") return undefined;
@@ -178,7 +197,15 @@ export default async function projectCommand([action, id, extra, last]: string[]
     if (!config.entries.includes(entry)) throw new Error("发起入口未登记");
     const capabilities = await Promise.all(config.routes.map(capability));
     show(capabilities);
-    const unavailable = capabilities.filter((item) => !item.available);
+    // An explicitly routed project may register alternative producers that are temporarily unavailable. The
+    // manager and independent final reviewer are still required, and ordinary dispatch must later prove a
+    // currently eligible route. The legacy all-routes validation remains unchanged without the owner opt-in.
+    const requiredRoutes = config.modelRouting?.enabled
+      ? new Set([config.manager, ...(config.finalReview ? [config.reviewRoute ?? config.manager] : [])])
+      : undefined;
+    const unavailable = capabilities.filter(
+      (item) => !item.available && (!requiredRoutes || requiredRoutes.has(item.id)),
+    );
     if (unavailable.length)
       throw new Error(
         `请确认登记路线。可选替代：${
@@ -204,6 +231,11 @@ export default async function projectCommand([action, id, extra, last]: string[]
         if (!existsSync(key)) writeFileSync(key, randomBytes(32), { mode: 0o600, flag: "wx" });
         const source = { entry, actor: localActor(), id: proposal?.revision ?? randomUUID() };
         project.create(config, source, approval);
+        if (config.modelRouting?.enabled)
+          project.registerRoutingCapabilities(
+            { entry, actor: source.actor, id: randomUUID() },
+            routingCapabilitiesFromChecks(config, capabilities),
+          );
       } finally {
         project.close();
       }
@@ -235,6 +267,27 @@ export default async function projectCommand([action, id, extra, last]: string[]
   const project = new Project(root);
   try {
     const state = project.state();
+    if (action === "model-refresh") {
+      if (extra !== undefined || last !== undefined) throw new Error(help);
+      return show(await refreshRouting(project));
+    }
+    if (action === "model-route") {
+      if (!extra || last !== undefined) throw new Error(help);
+      return show(project.routing(extra));
+    }
+    if (action === "model-policy") {
+      if (!extra || last !== undefined) throw new Error(help);
+      const policy = json(extra);
+      if (!policy || typeof policy !== "object" || Array.isArray(policy))
+        throw new Error("Use an explicit owner model-routing policy object");
+      const disabled = policy.enabled === false && Object.keys(policy).length === 1;
+      return show(
+        project.setModelRouting(
+          { entry: state.config.entries[0], actor: localActor(), id: randomUUID() },
+          disabled ? undefined : policy,
+        ),
+      );
+    }
     if (action === "memory-enable") {
       if (!extra || last !== undefined) throw new Error(help);
       project.enableMemory(
@@ -269,6 +322,10 @@ export default async function projectCommand([action, id, extra, last]: string[]
         if (Object.keys(data).some((k) => !["kind", "id", "key", "sha256", "decision"].includes(k)))
           throw new Error("Invalid idea decision fields");
         return show(project.ideaDecision(source, data.key, data.sha256, data.decision));
+      } else if (data.kind === "route-next") {
+        if (Object.keys(data).some((k) => !["kind", "id", "task", "version", "route", "reason"].includes(k)))
+          throw new Error("Invalid next-route request fields");
+        return show(project.requestRoute(source, data.task, data.version, data.route, data.reason));
       } else if (data.kind === "update") project.update(source, data.task, data.version, data.patch);
       else if (data.kind === "add-task") project.addTask(source, data.task, data.route);
       else if (data.kind === "decision") project.decide(source, data.approval, data.decision);
@@ -298,7 +355,16 @@ export default async function projectCommand([action, id, extra, last]: string[]
       const runner = scheduler(project, root);
       let owned = false;
       try {
+        // When explicitly opted in, recheck the same locally registered routes with the existing no-inference
+        // capability probes. No fallback to an unverified model and no recurring probe faster than the TTL.
+        let nextRoutingRefresh = 0;
         do {
+          const currentConfig = project.state().config;
+          if (currentConfig.modelRouting?.enabled && Date.now() >= nextRoutingRefresh) {
+            const age = currentConfig.modelRouting.capabilityMaxAgeMs ?? 600000;
+            if (!project.routingCapabilitiesFresh(Date.now())) await refreshRouting(project);
+            nextRoutingRefresh = Date.now() + Math.max(1000, Math.floor(age / 2));
+          }
           owned = await runner.tick();
           const current = project.state();
           if (

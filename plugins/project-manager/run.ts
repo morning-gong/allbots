@@ -19,6 +19,7 @@ import { codingInstructions, editingWorkspace } from "./project-workspace.ts";
 import { createMemoryAccess } from "./memory-access.ts";
 import { evidenceIndex, readProjectEvidence, sourceEvidenceIndex } from "./memory-evidence.ts";
 import type { ProjectMemory } from "./memory-view.ts";
+import type { RoutingCapability } from "./model-routing.ts";
 
 export function resolveRoutes(config: Config) {
   const localCodex = join(import.meta.dirname, "../../local-codex/codex.cmd");
@@ -106,6 +107,39 @@ export async function capability(route: Route) {
         : String(error).split("\n")[0],
     };
   }
+}
+
+/** A real local CLI capability observation, not proof of a completed vendor turn or a model quality score. */
+export function routingCapabilitiesFromChecks(
+  config: Config,
+  checks: readonly Pick<Awaited<ReturnType<typeof capability>>, "id" | "available">[],
+  checkedAt = Date.now(),
+): RoutingCapability[] {
+  if (!config.modelRouting?.enabled) return [];
+  return config.routes
+    .filter((r) => config.modelRouting!.allowedRoutes.includes(r.id))
+    .map((route) => {
+      const check = checks.find((c) => c.id === route.id),
+        available = check?.available === true;
+      // Only the subscription-login probes explicitly verify OAuth/ChatGPT instead of API credentials. A catalog
+      // row alone is not a statement about the vendor's billing or the model/effort actually used in a turn.
+      const oauth = available && ["codex", "claude"].includes(route.use) && route.model === undefined;
+      return {
+        route: structuredClone(route),
+        provenance: "live",
+        available,
+        cash: oauth ? "subscription" : "unknown",
+        checkedAt,
+        ...(available && route.model !== undefined && route.use === "antigravity" && { exactModel: route.model }),
+        ...(oauth && { defaultIdentity: route.app }),
+        ...(available && ["codex", "claude", "antigravity"].includes(route.use) && { edit: true }),
+      };
+    });
+}
+export async function probeRoutingCapabilities(config: Config) {
+  if (!config.modelRouting?.enabled) throw new Error("Owner has not enabled evidence-based model routing");
+  const routes = config.routes.filter((r) => config.modelRouting!.allowedRoutes.includes(r.id));
+  return routingCapabilitiesFromChecks(config, await Promise.all(routes.map(capability)));
 }
 
 function reviewRequest(attempt: Attempt, acceptance: string) {
@@ -278,7 +312,13 @@ function payload(text?: string): unknown {
   return extractPayload(text);
 }
 
-export function scheduler(project: Project, root: string, beforeReceipt?: (run: number) => void, now?: () => number) {
+export function scheduler(
+  project: Project,
+  root: string,
+  beforeReceipt?: (run: number) => void,
+  now?: () => number,
+  routing?: { allowOfflineFixture?: true },
+) {
   // SQLite releases this lock when the scheduler is killed. Inputs use project.db and remain writable during a tick.
   const lock = new DatabaseSync(join(root, "scheduler.db"));
   const cwd = join(root, "workspace");
@@ -323,7 +363,12 @@ export function scheduler(project: Project, root: string, beforeReceipt?: (run: 
       hub: {
         async work({ capacity }) {
           const cancel = project.cancellations();
-          const next = capacity ? project.claim() : undefined;
+          const next = capacity
+            ? project.claim({
+                ...(routing?.allowOfflineFixture && { allowOfflineFixture: true as const }),
+                ...(now && { now: now() }),
+              })
+            : undefined;
           if (!next) return { cancel };
           const ownCwd = join(cwd, "run-" + next.run);
           try {

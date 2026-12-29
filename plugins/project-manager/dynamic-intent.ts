@@ -41,6 +41,7 @@ export type IdeaGraph = {
   > & {
     dynamicIntent?: DynamicIntentPolicy;
     memorySharing?: unknown;
+    modelRouting?: unknown;
     inputs?: string;
   };
   tasks: readonly IdeaTask[];
@@ -194,6 +195,7 @@ export function captureIdeaBasis(graph: IdeaGraph, targetTask?: string): IdeaBas
       sourceReview: c.sourceReview,
       dynamicIntent: c.dynamicIntent,
       memorySharing: c.memorySharing,
+      modelRouting: c.modelRouting,
       planningCaps: graph.planningCaps,
     },
     tasks: tasks.map((t) => ({
