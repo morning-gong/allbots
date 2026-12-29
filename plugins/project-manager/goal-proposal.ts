@@ -9,6 +9,7 @@ import { chargedTokens, mergeUsage, type Result } from "../../protocol/validate.
 import { createWorker } from "../../worker/worker.ts";
 import { extractPayload } from "./handoff.ts";
 import { questionnaire, readDraft, withIntakeLock } from "./intake.ts";
+import { validateMemorySharing, type MemorySharing } from "./memory-view.ts";
 import { Project, type Config, type Route, type Task } from "./project.ts";
 import { inspectAttempt } from "./recovery.ts";
 import { capability, resolveRoutes } from "./run.ts";
@@ -18,6 +19,7 @@ export type GoalEnvelope = Omit<Config, "tasks" | "direct" | "directTriage"> & {
   maxTasks: number;
   maxTaskCalls: number;
   sourceReview?: true;
+  memorySharing?: MemorySharing;
 };
 export type ApprovedPlanning = {
   route: Route;
@@ -28,7 +30,8 @@ export type ApprovedPlanning = {
   caps: Pick<GoalEnvelope, "maxTasks" | "maxTaskCalls" | "pools" | "tokenBudgets">;
 };
 export type GoalAuthorization = ApprovedPlanning;
-type Candidate = { config: Config; approval: ApprovedPlanning };
+type GoalConfig = Config & { memorySharing?: MemorySharing };
+type Candidate = { config: GoalConfig; approval: ApprovedPlanning };
 type Draft = {
   envelope: GoalEnvelope;
   authorization: string;
@@ -81,6 +84,7 @@ const envelopeFields = [
   "workspace",
   "tokenBudgets",
   "sourceReview",
+  "memorySharing",
 ];
 const routeFields = ["id", "app", "model", "use", "pool", "program", "command", "effort", "timeout"];
 const taskFields = ["id", "goal", "input", "dependencies", "outputs", "allowedRoutes", "maxCalls", "route", "reason"];
@@ -91,9 +95,24 @@ const capsOf = (e: GoalEnvelope) => ({
   pools: e.pools,
   tokenBudgets: e.tokenBudgets,
 });
-function configOf(e: GoalEnvelope, tasks: Task[], pools = e.pools): Config {
+function configOf(e: GoalEnvelope, tasks: Task[], pools = e.pools): GoalConfig {
   const { entry: _, maxTasks: __, maxTaskCalls: ___, ...base } = e;
   return { ...base, pools, tasks };
+}
+// Before the DAG exists, collect only the owner-named IDs that the final proposal must include.
+// The shared validator checks policy structure, grants and task IDs. No placeholder is executable.
+function memoryTaskIds(policy: unknown): string[] {
+  if (!object(policy) || !object(policy.readers)) return [];
+  requireThat(Object.keys(policy.readers).length <= 64, "Memory reader limit exceeded");
+  const names = new Set<string>();
+  for (const [reader, grant] of Object.entries(policy.readers)) {
+    names.add(reader);
+    if (object(grant) && Array.isArray(grant.tasks)) {
+      requireThat(grant.tasks.length <= 64, "Memory target grant limit exceeded");
+      for (const target of grant.tasks) if (typeof target === "string") names.add(target);
+    }
+  }
+  return [...names];
 }
 function planningPrompt(e: GoalEnvelope) {
   // Only expose route identities and capabilities necessary for the plan, not command lines or credentials.
@@ -114,6 +133,7 @@ function planningPrompt(e: GoalEnvelope) {
       finalReview: e.finalReview,
       reviewRoute: e.reviewRoute,
       workspaceTaskIds: e.workspace?.tasks,
+      requiredMemoryTaskIds: e.memorySharing ? memoryTaskIds(e.memorySharing) : undefined,
       joint: e.joint,
       humanAcceptance: e.humanAcceptance,
     }),
@@ -164,7 +184,10 @@ function validateEnvelope(value: unknown): GoalEnvelope {
       "Token budget contains unknown fields",
     );
   // Validate existing owner-controlled configuration before any model sees it. Placeholder tasks are never dispatched.
-  const ids = e.workspace?.tasks ?? ["proposal-placeholder"];
+  const declared = [...new Set([...(e.workspace?.tasks ?? []), ...memoryTaskIds(e.memorySharing)])];
+  requireThat(declared.length <= e.maxTasks, "Owner-named workspace and memory tasks exceed maxTasks");
+  const ids = declared.length ? declared : ["proposal-placeholder"];
+  validateMemorySharing({ tasks: ids.map((id) => ({ id })), memorySharing: e.memorySharing });
   const candidateRoutes = e.routes
     .filter((r) => r.id !== e.reviewRoute && (!e.workspace || ["codex", "claude", "antigravity"].includes(r.use)))
     .map((r) => r.id);
@@ -242,6 +265,8 @@ function seal(e: GoalEnvelope, authorization: string, at: string, result: Result
     return task as unknown as Task;
   });
   const config = configOf(e, proposed, pools as Record<string, number>);
+  // The plan must contain every owner-approved reader and target task. Model output cannot extend the policy.
+  validateMemorySharing({ tasks: config.tasks, memorySharing: e.memorySharing });
   Project.validate(config);
   const needed: Record<string, number> = Object.fromEntries(Object.keys(e.pools).map((k) => [k, 0]));
   const manager = managerOf(e);
@@ -307,6 +332,7 @@ function view(d: Draft, root: string) {
     entry: d.envelope.entry,
     manager: d.envelope.manager,
     caps: capsOf(d.envelope),
+    memorySharing: d.envelope.memorySharing,
     callsAuthorized: 1,
     goal: d.envelope.goal,
     acceptance: d.envelope.acceptance,
@@ -450,6 +476,7 @@ export function goalProposal(root: string, revision?: string) {
     "Stored goal proposal hash mismatch",
   );
   requireThat(revision === undefined || revision === saved, "Goal proposal revision mismatch");
+  validateMemorySharing({ tasks: config.tasks, memorySharing: config.memorySharing });
   Project.validate(config);
   return { revision: saved, config, entry: d.envelope.entry };
 }

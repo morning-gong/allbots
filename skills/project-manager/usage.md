@@ -180,3 +180,8 @@ For projects starting with an owner goal instead of prewritten task cards, see [
 源码独立复核项目若显示等待负责人联合验证，须在负责人自己控制的集成 checkout 汇总并审查各隔离分支，再按使用说明提交真实的 code-validate 请求（含明确本地代码运行确认）。模型输出的通过报告不能代替这一步。
 
 To require an independent review of actual Git differences and an owner-run integrated test rather than only textual task receipts, use the opt-in procedure in [source review](../../docs/source-review.md). No workflow automatically merges or pushes.
+
+
+### 共享项目记忆（默认关闭）
+
+负责人需要允许指定任务读取其他任务的已验收证据时，可在 owner envelope 或手工配置里明确填写 memorySharing 策略，或在没有活跃尝试时从本地 owner CLI 显式启用。经理只能沿用该权限，不能扩大授权。查看 [共享项目记忆与审计](../../docs/project-memory.md)。真实厂商 CLI 读取能力仍需验证。
