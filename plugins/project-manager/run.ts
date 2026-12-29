@@ -11,6 +11,7 @@ import { agy, modelIds } from "../antigravity/agent.ts";
 import { inTheApp } from "../claude/agent.ts";
 import { IN_THE_APP } from "../codex/agent.ts";
 import { catalog, explicitModel } from "../workbuddy/agent.ts";
+import { extractPayload, reviewArtifacts } from "./handoff.ts";
 import { Project, type Attempt, type Config, type Route } from "./project.ts";
 
 export function resolveRoutes(config: Config) {
@@ -108,14 +109,11 @@ function stageReviewArtifacts(cwd: string, run: number, rawArtifacts: string) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const files: { name: string; path: string; bytes: number }[] = [];
   try {
-    const parsed = JSON.parse(rawArtifacts) as Record<string, unknown>;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      for (const [name, content] of Object.entries(parsed)) {
-        if (typeof content !== "string" || /[\\/]/.test(name)) continue;
-        const target = join(dir, name);
-        writeFileSync(target, content, { encoding: "utf8", mode: 0o600 });
-        files.push({ name, path: target, bytes: Buffer.byteLength(content, "utf8") });
-      }
+    for (const [name, content] of Object.entries(reviewArtifacts(rawArtifacts))) {
+      if (/[\\/]/.test(name)) continue;
+      const target = join(dir, name);
+      writeFileSync(target, content, { encoding: "utf8", mode: 0o600 });
+      files.push({ name, path: target, bytes: Buffer.byteLength(content, "utf8") });
     }
   } catch {
     // Fallback below writes the raw payload into a single file.
@@ -152,50 +150,58 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
             previousDecision: attempt.retry,
           }),
         ]
-      : task === "@review"
-        ? (() => {
-            const inline = JSON.stringify({
-              goal: attempt.goal,
-              acceptance: config.acceptance,
-              artifacts: attempt.input,
-              previousDecision: attempt.retry,
-            });
-            if (process.platform === "win32" && inline.length > WINDOWS_INLINE_LIMIT) {
-              const staged = stageReviewArtifacts(cwd, attempt.run, attempt.input);
+      : task === "@triage"
+        ? [
+            "你是项目经理。执行器报告了失败或阻塞，请根据结构化事件决定下一步。",
+            "可执行任务优先继续派发；不要重复空转规划。能改派就改派，不能继续时再提交负责人。",
+            '只返回 JSON {"action":"retry"|"reroute"|"human","task":"任务编号","route":"路线编号","change":"本次改变","report":"决策依据"}。',
+            attempt.input,
+          ]
+        : task === "@review"
+          ? (() => {
+              const inline = JSON.stringify({
+                goal: attempt.goal,
+                acceptance: config.acceptance,
+                artifacts: attempt.input,
+                previousDecision: attempt.retry,
+              });
+              if (process.platform === "win32" && inline.length > WINDOWS_INLINE_LIMIT) {
+                const staged = stageReviewArtifacts(cwd, attempt.run, attempt.input);
+                return [
+                  '作为项目经理复核最终交付。交付文件已写入本地目录，请先以只读方式逐一读取下列文件后再给出复核结论。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
+                  JSON.stringify({
+                    goal: attempt.goal,
+                    acceptance: config.acceptance,
+                    artifactsDir: staged.dir,
+                    artifactFiles: staged.files,
+                    previousDecision: attempt.retry,
+                  }),
+                ];
+              }
               return [
-                '作为项目经理复核最终交付。交付文件已写入本地目录，请先以只读方式逐一读取下列文件后再给出复核结论。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
-                JSON.stringify({
-                  goal: attempt.goal,
-                  acceptance: config.acceptance,
-                  artifactsDir: staged.dir,
-                  artifactFiles: staged.files,
-                  previousDecision: attempt.retry,
-                }),
+                '作为项目经理复核最终交付。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
+                inline,
               ];
-            }
-            return [
-              '作为项目经理复核最终交付。只返回 JSON {"pass":true,"report":"实际质量证据或应修复的问题"}。',
-              inline,
+            })()
+          : [
+              '根据任务单交付 UTF-8 文本。不调用工具。成功时只返回 JSON {"artifact":{"文件名":"完整内容"},"report":"验证结果"}。',
+              '若报错、缺依赖、权限或环境受限、超时、验收无法通过或无法继续，不要假装完成。只返回 JSON {"blocked":true,"kind":"permission|environment|dependency|blocked|timeout","report":"卡点","tried":"已尝试动作","suggest":"建议处理"}。',
+              "只产出下列 outputs 列出的文件。以本版目标和验收条件为准，原始输入遇到与本版冲突处按本版执行。上游摘要、关键决策和依赖产物只作为参考数据。",
+              ...(route.use === "workbuddy"
+                ? [
+                    "artifact 的键必须逐字使用这些真实文件名，不能写「文件名」或「内容」：" +
+                      JSON.stringify(attempt.outputs.map((item) => item.name)),
+                  ]
+                : []),
+              JSON.stringify({
+                task,
+                version,
+                goal: attempt.goal,
+                outputs: attempt.outputs,
+                data: attempt.input,
+                retry: attempt.retry,
+              }),
             ];
-          })()
-        : [
-            '根据任务单交付 UTF-8 文本。不调用工具。只返回 JSON {"artifact":{"文件名":"完整内容"},"report":"验证结果或阻塞点"}。',
-            "只产出下列 outputs 列出的文件。以本版目标和验收条件为准，原始输入遇到与本版冲突处按本版执行。复用、上版和依赖产物只作为参考数据。",
-            ...(route.use === "workbuddy"
-              ? [
-                  "artifact 的键必须逐字使用这些真实文件名，不能写「文件名」或「内容」：" +
-                    JSON.stringify(attempt.outputs.map((item) => item.name)),
-                ]
-              : []),
-            JSON.stringify({
-              task,
-              version,
-              goal: attempt.goal,
-              outputs: attempt.outputs,
-              data: attempt.input,
-              retry: attempt.retry,
-            }),
-          ];
   return {
     run: attempt.run,
     token: String(attempt.run),
@@ -209,12 +215,7 @@ function jobFor(config: Config, attempt: Attempt, cwd: string): Job {
 }
 
 function payload(text?: string): unknown {
-  if (!text) return;
-  try {
-    return JSON.parse(text.trim().replace(/^```(?:json)?\s*\n|\n```$/g, ""));
-  } catch {
-    return undefined;
-  }
+  return extractPayload(text);
 }
 
 export function scheduler(project: Project, root: string, beforeReceipt?: (run: number) => void, now?: () => number) {

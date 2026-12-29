@@ -2,10 +2,13 @@
 
 A local, cross-app AI project orchestrator. Give one manager a goal, fan out independent tasks to configured agents, and bring the results back for review.
 
-[简体中文（完整说明）](README.md) · [Project manager guide](skills/project-manager/usage.md) · [WorkBuddy adapter](docs/workbuddy-project.md)
+[简体中文（完整说明）](README.md) · [Project manager guide](skills/project-manager/usage.md) · [WorkBuddy adapter](docs/workbuddy-project.md) · [Known issues](docs/known-issues.md)
 
 - Assign a configured AI as manager and delegate tasks across Codex, Antigravity and WorkBuddy CLI routes.
 - Schedule by dependencies, control concurrency, limit attempts through shared subscription pools, and validate deliverables with machine and human checks.
+- Pass a bounded DAG handoff packet downstream: upstream summaries, decisions, acceptance results and excerpted artifacts, not the full prior conversation.
+- Send executor failures and blocks back to the manager as structured incidents so the manager can retry, reroute, or escalate to a human.
+- Prefer ready tasks over extra manager planning, reject cyclic dependencies, and expose stall reasons in `project progress`.
 - Retain task revisions and receipts across interruptions. Gmail is an optional project-control channel.
 
 This is a Grok Bot-style coordination pattern, not an official Grok integration. Listed providers depend on their own official CLI support, authentication and account entitlements.
@@ -23,9 +26,13 @@ node bin/agent-autoloop.ts project draft my-project codex
 
 See the project manager guide before dispatching real work. Inherited installers target upstream releases, not this fork.
 
-## Preview status
+## Architecture
 
-Type checking passed on Windows. The targeted Windows suite passed 11 of 12 tests; the model timeout and single-attempt assertion did not pass in either run. Do not rely on automatic timed cancellation for unattended long-running work in this preview.
+`plugins/project-manager/` stores tasks, routes, shared call budgets and acceptance. The manager first writes a dispatch plan, then the scheduler claims ready tasks whose dependencies have passed. Shared pools count local CLI launches, not vendor tokens. After every task passes, optional joint checks, manager review and human acceptance run.
+
+## Known limitations
+
+Unconfirmed attempts still need owner reconciliation and are not relaunched automatically. Direct mode has no manager triage turn. Oversized artifacts are excerpted. Windows timeout cancellation should be re-checked on that platform before unattended long runs. Details: [docs/known-issues.md](docs/known-issues.md).
 
 ## Attribution
 

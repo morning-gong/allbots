@@ -225,6 +225,8 @@ export default async function projectCommand([action, id, extra, last]: string[]
         approvals: current.approvals.filter((a) => !a.decision),
         uncertain: current.attempts.filter((a) => a.status === "unknown").map((a) => a.run),
         budget: current.budget,
+        dispatch: current.dispatch,
+        incidents: current.incidents.filter((item) => item.status !== "resolved"),
         queue: runner.queue(),
         schedulerBusy: !owned,
       });
