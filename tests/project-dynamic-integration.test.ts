@@ -482,3 +482,26 @@ test("a suggestion bound to an active attempt is not leaked into a different ret
     );
   });
 });
+
+test("direct triage never overlaps a still-running dynamic manager advice turn", () => {
+  withProject(
+    ({ project: p }) => {
+      const a = claim(p, "a");
+      const key = submit(p, request("direct-side-idea"));
+      const manager = claim(p, key);
+      p.receive(a.run, { outcome: "failed", error: "fixture failure" }, { report: "fixture failure" }, "started");
+      assert.equal(p.claim(), undefined, "Direct triage must wait for the single manager control turn");
+      assert.equal(p.state().attempts.find((x) => x.run === manager.run)?.status, "reserved");
+      p.receive(manager.run, { outcome: "done" }, none, "started");
+      claim(p, "@triage:a");
+    },
+    {
+      direct: true,
+      directTriage: true,
+      manager: "exec",
+      routes: [{ id: "exec", app: "Unlaunched fixture", use: "antigravity", pool: "e" }],
+      pools: { e: 12 },
+      tasks: [task("a")],
+    },
+  );
+});
