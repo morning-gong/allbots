@@ -1,11 +1,11 @@
 // Run the same assertion-backed offline fixtures used by regression and acceptance.
 // This orchestration demo never probes a real provider or points the test runner at an existing user project.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 
-const stages = [
+const quickStages = [
   {
     title: "Model routing and failure recovery",
     description:
@@ -37,16 +37,28 @@ const stages = [
     expectedTests: 1,
   },
 ] as const;
+const fullStage = {
+  title: "Real Git worktrees and renewed combined acceptance",
+  description:
+    "A local owner adopts one exact coding idea. The new task edits its own pinned worktree; the old accepted task stays unchanged. A fresh combined Node test and independent review precede human acceptance.",
+  file: "tests/project-coding-live-e2e.test.ts",
+  expectedTests: 1,
+  timeoutMs: 300000,
+} as const;
 
 function isolatedEnvironment(root: string): NodeJS.ProcessEnv {
   const home = join(root, "home");
   const temp = join(root, "fixtures");
   mkdirSync(home);
   mkdirSync(temp);
+  const gitTemplate = join(root, "git-template");
+  mkdirSync(gitTemplate);
+  const gitConfig = join(home, "gitconfig");
+  writeFileSync(gitConfig, "", { flag: "wx" });
   const env = Object.fromEntries(
     Object.entries(process.env).filter(
       ([key]) =>
-        !/^(?:AGENT_AUTOLOOP_|OPENAI_|ANTHROPIC_|GOOGLE_|GEMINI_|AGY_|CODEX_|CLAUDE_|WORKBUDDY_|CODEBUDDY_|TENCENT_)/i.test(
+        !/^(?:AGENT_AUTOLOOP_|OPENAI_|ANTHROPIC_|GOOGLE_|GEMINI_|AGY_|ANTIGRAVITY_|CODEX_|CLAUDE_|WORKBUDDY_|CODEBUDDY_|TENCENT_|GIT_)/i.test(
           key,
         ) &&
         !/^(?:NODE_OPTIONS|NODE_PATH|NODE_USE_ENV_PROXY|TEMP|TMP|TMPDIR|PATH|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$/i.test(
@@ -64,10 +76,26 @@ function isolatedEnvironment(root: string): NodeJS.ProcessEnv {
     TMP: temp,
     TEMP: temp,
     NO_PROXY: "127.0.0.1,localhost,::1",
+    // Fixture Git commands must not inherit caller repository selection, global hooks or remotes.
+    GIT_CONFIG_GLOBAL: gitConfig,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TEMPLATE_DIR: gitTemplate,
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_ALLOW_PROTOCOL: "",
+    GIT_TERMINAL_PROMPT: "0",
   };
 }
 
 function main() {
+  const options = process.argv.slice(2);
+  if (options.length === 1 && options[0] === "--help") {
+    console.log("Usage: npm run demo [-- --full]");
+    return 0;
+  }
+  if (options.length > 1 || (options.length === 1 && options[0] !== "--full"))
+    throw new Error("Usage: npm run demo [-- --full]");
+  const full = options[0] === "--full";
+  const stages = full ? [...quickStages, fullStage] : quickStages;
   if (Number(process.versions.node.split(".")[0]) < 24)
     throw new Error("The offline demo requires Node.js 24 or newer.");
   const repo = resolve(import.meta.dirname, "..");
@@ -75,6 +103,11 @@ function main() {
   let passed = 0;
   try {
     const env = isolatedEnvironment(root);
+    if (
+      full &&
+      spawnSync("git", ["--version"], { env, stdio: "ignore", windowsHide: true, timeout: 5000 }).status !== 0
+    )
+      throw new Error("The --full demo requires a local Git executable.");
     console.log("allbots offline project demo");
     console.log(
       "Actual local CLI fixtures, scheduler and SQLite / HTTP operations. No live model calls or provider credentials.",
@@ -86,6 +119,7 @@ function main() {
       const label = `[${index + 1}/${stages.length}] ${stage.title}`;
       console.log("\n" + label + "\n" + stage.description);
       const report = join(root, "stage-" + (index + 1) + ".tap");
+      const timeoutMs = "timeoutMs" in stage ? stage.timeoutMs : 180000;
       const args = [
         "--disable-warning=ExperimentalWarning",
         "--test",
@@ -94,7 +128,7 @@ function main() {
         "--test-reporter=tap",
         "--test-reporter-destination=" + report,
         "--test-concurrency=1",
-        "--test-timeout=180000",
+        "--test-timeout=" + timeoutMs,
         ...("names" in stage ? ["--test-name-pattern=" + stage.names] : []),
         stage.file,
       ];
@@ -104,7 +138,7 @@ function main() {
         env,
         stdio: "inherit",
         windowsHide: true,
-        timeout: 210000,
+        timeout: timeoutMs + 30000,
       });
       if (result.error) throw result.error;
       if (result.status !== 0) {
