@@ -1,8 +1,10 @@
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { adapterFor, type Reading } from "../../worker/agents.ts";
-import type { Result } from "../../protocol/validate.ts";
+import { mergeUsage, type Result } from "../../protocol/validate.ts";
+import { freshReadingUsage } from "../../worker/usage.ts";
 import type { Attempt } from "./project.ts";
+import { normalizeReceipt, type NormalizedReceipt, type ReceiptAttempt } from "./receipt.ts";
 
 // A truncated log is not a receipt: adapters may require the provider/model or session at the beginning and the
 // terminal event at the end. Bound both the allocation and the read even if a surviving supervisor is still writing.
@@ -27,142 +29,76 @@ function boundedText(path: string, limit: number) {
   }
 }
 
-const object = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === "object" && !Array.isArray(value);
-const words = (value: unknown): value is string => typeof value === "string" && !!value.trim();
-const blockedKinds = new Set([
-  "adapter-error",
-  "timeout",
-  "invalid-output",
-  "acceptance-failed",
-  "blocked",
-  "dependency",
-  "permission",
-  "environment",
-]);
-type RecoveryAttempt = Pick<Attempt, "task" | "route" | "input">;
-
-function decisionPacket(input: string) {
-  try {
-    const value = JSON.parse(input);
-    return object(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function isReceipt(attempt: RecoveryAttempt, value: unknown): "done" | "blocked" | undefined {
-  if (!object(value)) return;
-  const body = value;
-  const task = attempt.task;
-  // Mixing a successful artifact with a control turn or declared block is not a coherent terminal receipt.
-  if (task.startsWith("@") && ("artifact" in body || "blocked" in body)) return;
-  if (task === "@plan") return Array.isArray(body.tasks) ? "done" : undefined;
-  if (task === "@review") return typeof body.pass === "boolean" && words(body.report) ? "done" : undefined;
-  if (task === "@triage") {
-    if (
-      !words(body.task) ||
-      !words(body.report) ||
-      !words(body.action) ||
-      !["retry", "reroute", "human"].includes(body.action)
-    )
-      return;
-    const context = decisionPacket(attempt.input);
-    if (
-      !context ||
-      !Array.isArray(context.incidents) ||
-      !Array.isArray(context.tasks) ||
-      !Array.isArray(context.routes)
-    )
-      return;
-    const target = context.tasks.find((item) => object(item) && item.id === body.task);
-    if (
-      !object(target) ||
-      target.accepted !== false ||
-      !words(target.problem) ||
-      !context.incidents.some(
-        (item) =>
-          object(item) && item.task === body.task && item.version === target.version && item.status === "triaging",
-      ) ||
-      !Array.isArray(target.allowedRoutes)
-    )
-      return;
-    const selected = body.route === undefined ? target.route : body.route;
-    const permitted =
-      words(selected) &&
-      target.allowedRoutes.includes(selected) &&
-      context.routes.some((item) => object(item) && item.id === selected);
-    if (body.action === "human") return body.route === undefined || permitted ? "done" : undefined;
-    if (
-      !words(body.change) ||
-      !permitted ||
-      (body.action === "reroute" && (!words(body.route) || selected === target.route))
-    )
-      return;
-    return "done";
-  }
-  if (task.startsWith("@triage:")) {
-    const target = task.slice("@triage:".length);
-    const context = decisionPacket(attempt.input);
-    if (
-      !target ||
-      context?.task !== target ||
-      !words(context.problem) ||
-      (body.task !== undefined && body.task !== target) ||
-      !words(body.report)
-    )
-      return;
-    return body.retry === false || (body.retry === true && words(body.change)) ? "done" : undefined;
-  }
-  if (task.startsWith("@ask:")) return words(body.report) ? "done" : undefined;
-  if (task.startsWith("@")) return;
-  if (body.blocked === true) {
-    if (
-      "artifact" in body ||
-      !words(body.kind) ||
-      !blockedKinds.has(body.kind) ||
-      !words(body.report) ||
-      !words(body.tried) ||
-      !words(body.suggest)
-    )
-      return;
-    return "blocked";
-  }
-  return object(body.artifact) ? "done" : undefined;
-}
+type RecoveryAttempt = ReceiptAttempt & Pick<Attempt, "route">;
+export type LiveReceipt = {
+  result: Result;
+  launch: "started" | "not-started" | "unconfirmed";
+  uncertain: boolean;
+};
+export type TerminalReceipt = NormalizedReceipt & { launch: "started" | "not-started" };
 
 export async function recoverAttempt(
   dir: string,
   attempt: RecoveryAttempt,
   decode: (text: string) => unknown,
-): Promise<{ result: Result; payload?: unknown } | undefined> {
-  const marker = boundedText(join(dir, "exit-1"), 32)?.trim() ?? "";
+  live?: LiveReceipt,
+): Promise<TerminalReceipt | undefined> {
+  const exitPath = join(dir, "exit-1");
+  const marker = boundedText(exitPath, 32)?.trim() ?? "";
   const code = /^-?\d+$/.test(marker) && Number.isSafeInteger(Number(marker)) ? Number(marker) : null;
   const stdout = boundedText(join(dir, "stdout-1.log"), 2 * 1024 * 1024);
   let seen: Reading = {};
   if (stdout !== undefined) {
     try {
-      seen = (await adapterFor(attempt.route.use)).read(stdout, code, "");
+      seen = (await adapterFor(attempt.route.use)).read(
+        stdout,
+        code,
+        code === null ? "" : (boundedText(join(dir, "stderr-1.log"), 2 * 1024 * 1024) ?? ""),
+      );
     } catch {
       // A recorded nonzero process exit is independent of the availability of the adapter.
     }
   }
-  const usage = seen.usage || seen.sessionUsage ? { ...seen.sessionUsage, ...seen.usage } : undefined;
-  const details = { session: seen.session, usage };
-  if (code !== null && code !== 0)
-    return { result: { outcome: "failed", ...details, error: seen.error ?? "CLI exited with code " + code } };
-  if ((seen.finished || code === 0) && seen.text && !seen.error) {
-    let payload: unknown;
+  let payload: unknown;
+  if (seen.text) {
     try {
       payload = decode(seen.text);
-    } catch {
-      return;
-    }
-    const kind = isReceipt(attempt, payload);
-    if (kind === "done") return { result: { outcome: "done", ...details }, payload };
-    if (kind === "blocked" && object(payload) && words(payload.report))
-      return { result: { outcome: "failed", ...details, error: payload.report.slice(0, 500) }, payload };
+    } catch {}
   }
-  if (seen.finished && seen.error) return { result: { outcome: "failed", ...details, error: seen.error } };
-  // Exit zero says that the process stopped, not which task result it produced. Preserve the reservation.
+  // The registered worker already measured this particular launch. Never sum its accounting with replayed logs.
+  const usage = mergeUsage(live?.result.usage, freshReadingUsage(seen));
+  const details = { session: seen.session ?? live?.result.session, usage };
+  const known = live && !live.uncertain ? live : undefined;
+  function terminal(
+    result: Result,
+    value?: unknown,
+    launch: TerminalReceipt["launch"] = "started",
+  ): TerminalReceipt | undefined {
+    const receipt = normalizeReceipt(attempt, { ...result, ...details }, value);
+    return receipt && { ...receipt, launch };
+  }
+  if (known?.result.outcome === "cancelled")
+    return terminal(known.result, undefined, known.launch === "not-started" ? "not-started" : "started");
+  if (code !== null && code !== 0) {
+    const failure = seen.error ?? (known?.result.outcome === "failed" ? known.result.error : undefined);
+    return terminal({
+      outcome: "failed",
+      error: ("CLI exited with code " + code + (failure ? ": " + failure : "")).slice(0, 500),
+    });
+  }
+  if (seen.finished && seen.error) return terminal({ outcome: "failed", error: seen.error.slice(0, 500) }, payload);
+  if ((seen.finished || code === 0) && seen.text && !seen.error) {
+    // A confirmed failed turn (for example timeout) cannot be converted back into success by a trailing reply.
+    if (known?.result.outcome === "failed") return terminal(known.result, payload);
+    return terminal({ outcome: "done" }, payload);
+  }
+  if (known?.launch === "not-started" && !existsSync(exitPath) && !seen.started && !seen.finished)
+    return terminal(
+      known.result.outcome === "done" ? { outcome: "failed", error: "Agent launch did not start" } : known.result,
+      undefined,
+      "not-started",
+    );
+  if (known?.result.outcome === "failed" && !existsSync(exitPath)) return terminal(known.result, payload); // confirmed local stop without an exit marker
+  // Exit zero says that the process stopped, not which task result it produced. A worker may also have
+  // assembled a misleading response from truncated stdout. Preserve the original reservation in both cases.
 }

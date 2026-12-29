@@ -248,7 +248,7 @@ export function scheduler(project: Project, root: string, beforeReceipt?: (run: 
       const dir = join(root, "runs", `${a.run}-1`);
       try {
         const receipt = await recoverAttempt(dir, a, payload);
-        if (receipt) project.receive(a.run, receipt.result, receipt.payload, "started");
+        if (receipt) project.receive(a.run, receipt.result, receipt.payload, receipt.launch);
       } catch {
         // The attempt remains reserved until there is authoritative evidence or a recorded decision.
       }
@@ -265,8 +265,21 @@ export function scheduler(project: Project, root: string, beforeReceipt?: (run: 
         excludedEnv: /^(OPENAI|ANTHROPIC|GOOGLE|GEMINI|AGY)_(API_KEY|BASE_URL|AUTH_TOKEN|API_BASE)$/i,
         async complete(run, _token, result, evidence) {
           beforeReceipt?.(run);
-          if (evidence.uncertain) project.uncertain(run, result);
-          else project.receive(run, result, payload(evidence.text), evidence.launch);
+          const attempt = project.state().attempts.find((item) => item.run === run);
+          if (!attempt) throw new Error("Project attempt not registered");
+          if (attempt.status === "done") return undefined;
+          const receipt = await recoverAttempt(join(root, "runs", run + "-1"), attempt, payload, {
+            result,
+            launch: evidence.launch,
+            uncertain: evidence.uncertain,
+          });
+          if (receipt) project.receive(run, receipt.result, receipt.payload, receipt.launch);
+          else
+            project.uncertain(run, {
+              ...result,
+              outcome: "failed",
+              error: result.error ?? "CLI receipt remains unconfirmed",
+            });
           return undefined;
         },
       },
