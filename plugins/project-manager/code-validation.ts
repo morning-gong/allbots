@@ -2,6 +2,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   lstatSync,
@@ -12,7 +13,7 @@ import {
   watch,
   writeFileSync,
 } from "node:fs";
-import type { FSWatcher } from "node:fs";
+import type { FSWatcher, Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const PROVENANCE = "owner-local-node-validation-v1" as const;
@@ -77,6 +78,49 @@ const contains = (dir: string, path: string) => {
 };
 function requireThat(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
+}
+const unsharedFile = (stat: Stats) => stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1;
+function sameStat(a: Stats, b: Stats) {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.mode === b.mode &&
+    a.nlink === b.nlink &&
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs
+  );
+}
+/** Git blob equality alone does not establish physical isolation (hard links have identical bytes).
+ * Traverse the tracked path without accepting a linked ancestor/reparse point or aliased leaf. */
+function trackedFile(checkout: string, path: string) {
+  const parts = path.split("/");
+  requireThat(
+    parts.every((part) => part && part !== "." && part !== ".." && !/[\\:\x00-\x1f\x7f]/.test(part)),
+    "Unsafe tracked validation source path",
+  );
+  let file = checkout;
+  for (const [i, part] of parts.entries()) {
+    file = join(file, part);
+    const stat = lstatSync(file);
+    requireThat(!stat.isSymbolicLink(), "Tracked validation source has a linked path");
+    if (i < parts.length - 1) {
+      requireThat(
+        stat.isDirectory() && samePath(file, realpathSync(file)),
+        "Tracked validation source has an aliased ancestor",
+      );
+    } else {
+      requireThat(
+        unsharedFile(stat) &&
+          contains(checkout, realpathSync(file)) &&
+          samePath(file, realpathSync(file)) &&
+          stat.size <= MAX_FILE,
+        "Tracked source is not a bounded, local, unshared regular file",
+      );
+      return { file, stat };
+    }
+  }
+  throw new Error("Invalid tracked validation source path");
 }
 const utf8 = (data: Buffer) => new TextDecoder("utf-8", { fatal: true }).decode(data);
 const gitEnv = () => ({
@@ -196,17 +240,13 @@ function snapshot(target: CodeValidationTarget): Snapshot {
       "Validation does not support symlink or submodule sources",
     );
     requireThat(index.get(path) === info[0] + " " + info[2], "Integration index does not match the approved Git tree");
-    const file = join(checkout, path);
-    const stat = lstatSync(file);
-    requireThat(
-      stat.isFile() && !stat.isSymbolicLink() && contains(checkout, realpathSync(file)) && stat.size <= MAX_FILE,
-      "Tracked source is not a bounded, local regular file",
-    );
+    const { file, stat } = trackedFile(checkout, path);
     requireThat(
       process.platform === "win32" || !!(stat.mode & 0o100) === (info[0] === "100755"),
       "Working executable mode does not match the approved Git tree",
     );
     const bytes = readBounded(file, MAX_FILE);
+    requireThat(sameStat(stat, trackedFile(checkout, path).stat), "Tracked source changed while reading");
     requireThat(
       matchesBlob(bytes, info[2]),
       "Working source does not match the approved Git blob (or reversible CRLF conversion)",
@@ -401,12 +441,12 @@ function save(file: string, bytes: Buffer) {
 }
 function readBounded(file: string, limit: number) {
   const pathStat = lstatSync(file);
-  requireThat(pathStat.isFile() && !pathStat.isSymbolicLink(), "Invalid validation evidence file");
-  const fd = openSync(file, "r");
+  requireThat(unsharedFile(pathStat) && pathStat.size <= limit, "Invalid or shared validation evidence file");
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
     requireThat(
-      stat.isFile() && stat.size <= limit && stat.ino === pathStat.ino && stat.dev === pathStat.dev,
+      unsharedFile(stat) && stat.size <= limit && sameStat(stat, pathStat) && sameStat(stat, lstatSync(file)),
       "Invalid validation evidence file",
     );
     const data = Buffer.alloc(stat.size);
@@ -416,9 +456,10 @@ function readBounded(file: string, limit: number) {
       requireThat(got > 0, "Validation evidence changed while reading");
       pos += got;
     }
-    const after = fstatSync(fd);
     requireThat(
-      after.size === stat.size && after.mtimeMs === stat.mtimeMs,
+      readSync(fd, Buffer.alloc(1), 0, 1, pos) === 0 &&
+        sameStat(stat, fstatSync(fd)) &&
+        sameStat(stat, lstatSync(file)),
       "Validation evidence changed while reading",
     );
     return data;

@@ -1,7 +1,7 @@
 // An owner-run validation is tied to the actual checkout and exact source bytes, not a claimed test result.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -186,6 +186,40 @@ test("integration proof ignores Git replacement objects and never invokes an aut
     assert.equal(git("rev-parse", "HEAD^{tree}"), replacedTree);
     assert.equal(git("status", "--porcelain"), "");
     await assert.rejects(runCodeValidation(req), /approved Git tree/);
+    assert.equal(verifyCodeValidation(req.evidenceDir, before.id, req), undefined);
+  });
+});
+
+test("owner validation refuses a physically shared tracked source even when Git bytes and HEAD are unchanged", async () => {
+  await fixture(async (req) => {
+    const before = await runCodeValidation(req);
+    assert.equal(before.passed, true);
+    assert.ok(verifyCodeValidation(req.evidenceDir, before.id, req));
+    // Replace an unchanged tracked script with a hard link to the original owner checkout. Both
+    // paths still contain the approved Git blob, but an integration write would now mutate the owner.
+    const original = join(req.repository, "green.mjs");
+    const shared = join(req.checkout, "green.mjs");
+    const bytes = readFileSync(original);
+    unlinkSync(shared);
+    linkSync(original, shared);
+    assert.ok(lstatSync(shared).nlink > 1);
+    assert.deepEqual(readFileSync(shared), bytes);
+    assert.equal(verifyCodeValidation(req.evidenceDir, before.id, req), undefined);
+    await assert.rejects(runCodeValidation(req), /hard.link|shared|regular file/i);
+    assert.deepEqual(readFileSync(original), bytes);
+  });
+});
+
+test("a validation proof cannot point at a hard-linked log outside its private evidence directory", async () => {
+  await fixture(async (req) => {
+    const before = await runCodeValidation(req);
+    assert.equal(before.passed, true);
+    const log = join(req.evidenceDir, before.id, "stdout.log");
+    const aliased = join(req.evidenceDir, "outside-record.log");
+    writeFileSync(aliased, readFileSync(log));
+    unlinkSync(log);
+    linkSync(aliased, log);
+    assert.ok(lstatSync(log).nlink > 1);
     assert.equal(verifyCodeValidation(req.evidenceDir, before.id, req), undefined);
   });
 });
