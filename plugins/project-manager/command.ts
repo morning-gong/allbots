@@ -257,10 +257,20 @@ export default async function projectCommand([action, id, extra, last]: string[]
     const db = new DatabaseSync(join(root, "project.db"), { readOnly: true });
     try {
       const stored = db.prepare("SELECT state FROM project WHERE id=1").get();
-      if (!stored || !JSON.parse(String(stored.state)).config?.memorySharing?.enabled)
-        throw new Error("Project memory sharing is not enabled by the owner");
+      if (!stored) throw new Error("Project memory is unavailable");
+      const saved = JSON.parse(String(stored.state)) as ReturnType<Project["state"]>;
+      if (action === "memory-audit") {
+        if (!saved.config?.memorySharing?.enabled) {
+          // Revoking sharing immediately blocks every worker, but the original local owner must still
+          // be able to investigate the metadata-only access history. No content or grant is returned.
+          const start = saved.inputs?.filter((input) => input.kind === "start");
+          if (start?.length !== 1 || start[0].actor !== localActor())
+            throw new Error("Project memory sharing is not enabled by the owner");
+        }
+        return show(readMemoryAudit(root));
+      }
+      if (!saved.config?.memorySharing?.enabled) throw new Error("Project memory sharing is not enabled by the owner");
       if (action === "memory-history") return show(listProjectMemoryRevisions(db));
-      if (action === "memory-audit") return show(readMemoryAudit(root));
       const snapshot = readProjectMemory(db, extra);
       if (!snapshot) throw new Error("Requested project memory snapshot is not available");
       return show(snapshot);
