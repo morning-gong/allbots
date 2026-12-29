@@ -1,12 +1,14 @@
 // Offline vendor doubles run through the production scheduler, worktrees, CLI validation, and reviewer transport.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Project, type Config } from "../plugins/project-manager/project.ts";
+import { verifyCodeValidation } from "../plugins/project-manager/code-validation.ts";
 import { scheduler } from "../plugins/project-manager/run.ts";
 
 const owner = { entry: "owner", actor: "owner", id: "start" };
@@ -73,7 +75,7 @@ function fakeApp(area: string) {
       'const task=ptr("/task")??(planned?"plan":reviewing?"review":undefined);assert.ok(task);',
       'const edit=task==="left"||task==="right";',
       'assert.equal(arg("--mode"),edit?"accept-edits":"plan");assert.equal(arg("--model"),reviewing?"qa-fixture":"editor-fixture");',
-      'writeFileSync(join(here,task+".entered"),process.cwd(),{flag:"wx"});',
+      'writeFileSync(join(here,task+".entered"),process.cwd(),{flag:reviewing?"w":"wx"});',
       "let result;",
       'if(planned){assert.ok(!request.routes.some(r=>r.id==="qa"));result={tasks:request.tasks.map(t=>({id:t.id,route:"editor",reason:"test fixture"}))}}',
       'else if(edit){assert.equal(readFileSync("same.txt","utf8"),original);',
@@ -171,7 +173,7 @@ test("sourceReview gates final reviewer on real owner validation, supplies full 
       sourceReview: true,
       workspace: { repository: repo, base, tasks: ids },
       entries: ["owner"],
-      pools: { editor: 3, qa: 1 },
+      pools: { editor: 3, qa: 2 },
       maxConcurrent: 2,
       routes: [
         {
@@ -226,17 +228,20 @@ test("sourceReview gates final reviewer on real owner validation, supplies full 
       request,
       JSON.stringify({ checkout, expectedHead, argv: ["--test", "check.test.mjs"], acknowledgeLocalCode: true }),
     );
-    const registered = execFileSync(
-      process.execPath,
-      ["--disable-warning=ExperimentalWarning", cli, "project", "code-validate", "demo", request],
-      {
-        encoding: "utf8",
-        env: { ...process.env, AGENT_AUTOLOOP_HOME: area },
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 90000,
-      },
-    );
-    const validationReceipt = JSON.parse(registered);
+    const register = () =>
+      JSON.parse(
+        execFileSync(
+          process.execPath,
+          ["--disable-warning=ExperimentalWarning", cli, "project", "code-validate", "demo", request],
+          {
+            encoding: "utf8",
+            env: { ...process.env, AGENT_AUTOLOOP_HOME: area },
+            stdio: ["ignore", "pipe", "pipe"],
+            timeout: 90000,
+          },
+        ),
+      );
+    const validationReceipt = register();
     assert.equal(validationReceipt.passed, true, "owner CLI must run the real combined test");
     assert.equal(project.state().codeReviewGate?.validationId, validationReceipt.id);
     await tickUntil(() => project.state().status === "awaiting-acceptance");
@@ -249,21 +254,56 @@ test("sourceReview gates final reviewer on real owner validation, supplies full 
     assert.equal(checked.budget.editor.spent, 3);
     const acceptance = checked.approvals.find((a) => a.kind === "acceptance" && !a.decision)!;
     assert.ok(acceptance);
+    const validationDir = join(root, "code-validation");
+    const evidenceDir = join(validationDir, validationReceipt.id);
+    const stdoutPath = join(evidenceDir, "stdout.log");
+    const recordPath = join(evidenceDir, "record.json");
+    const changedLog = readFileSync(stdoutPath, "utf8").replace(
+      "combined source fixture passes",
+      "forged test output that remains locally self-consistent",
+    );
+    assert.ok(changedLog.includes("forged test output"));
+    const forged = JSON.parse(readFileSync(recordPath, "utf8"));
+    forged.stdout = {
+      bytes: Buffer.byteLength(changedLog),
+      sha256: createHash("sha256").update(changedLog).digest("hex"),
+    };
+    writeFileSync(stdoutPath, changedLog);
+    writeFileSync(recordPath, JSON.stringify(forged, null, 2));
+    // The changed files still agree with each other. The approval must be bound to the original validation snapshot.
+    assert.ok(verifyCodeValidation(validationDir, validationReceipt.id, checked.codeValidation!.target));
+    assert.throws(
+      () => project.decide({ ...owner, id: "accept-forged-log" }, acceptance.id, "accept"),
+      /validation|changed|review/i,
+    );
+    assert.notEqual(project.state().status, "accepted");
+    assert.equal(project.state().delivery, undefined);
+    assert.equal(project.state().approvals.find((a) => a.id === acceptance.id)?.decision, "superseded");
+    assert.equal(project.state().codeReviewGate?.status, "awaiting-owner-combined-validation");
+    const fresh = register();
+    assert.equal(fresh.passed, true);
+    assert.notEqual(fresh.id, validationReceipt.id);
+    await tickUntil(() => project.state().status === "awaiting-acceptance");
+    const freshState = project.state();
+    const freshAcceptance = freshState.approvals.find((a) => a.kind === "acceptance" && !a.decision)!;
+    assert.ok(freshAcceptance);
+    assert.notEqual(freshAcceptance.id, acceptance.id);
+    assert.equal(freshState.budget.qa.spent, 2);
     // An accepted executor's actual worktree is still editable; never let its changed hash inherit old acceptance.
     writeFileSync(join(paths.left, "same.txt"), sourceFor("left") + "\nchanged after independent review\n");
     assert.throws(
-      () => project.decide({ ...owner, id: "accept-stale" }, acceptance.id, "accept"),
+      () => project.decide({ ...owner, id: "accept-stale" }, freshAcceptance.id, "accept"),
       /validation|changed|review/i,
     );
     assert.notEqual(project.state().status, "accepted");
     assert.equal(project.state().delivery, undefined);
     assert.equal(project.state().codeReviewGate?.status, "awaiting-owner-combined-validation");
-    assert.equal(project.state().approvals.find((a) => a.id === acceptance.id)?.decision, "superseded");
+    assert.equal(project.state().approvals.find((a) => a.id === freshAcceptance.id)?.decision, "superseded");
     assert.equal(git(checkout, "rev-parse", "HEAD"), expectedHead);
     assert.equal(readFileSync(join(repo, "same.txt"), "utf8"), "untouched owner changes");
     assert.deepEqual(
       project.state().attempts.map((a) => a.route.id),
-      ["editor", "editor", "editor", "qa"],
+      ["editor", "editor", "editor", "qa", "qa"],
     );
   } finally {
     writeFileSync(join(area, "release"), "cleanup");
