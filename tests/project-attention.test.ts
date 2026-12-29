@@ -218,6 +218,39 @@ test("a failed final review still reserves the last call for an eventual review 
     assert.equal(p.state().budget.p.spent, 3);
   }));
 
+test("late direct triage for an earlier run cannot release a same-version identical later failure", () =>
+  fixture((p) => {
+    const c: Config = {
+      ...config(),
+      direct: true,
+      directTriage: true,
+      pools: { p: 8 },
+      tasks: [{ ...task("one"), maxCalls: 3 }],
+    };
+    p.create(c, owner("direct"));
+    const first = p.claim()!;
+    p.receive(first.run, { outcome: "failed", error: "same failure" }, undefined, "started");
+    const old = p.claim()!;
+    assert.equal(old.task, "@triage:one");
+    p.control(owner("manual-retry"), "one", "retry", { route: "manager", change: "owner chose a different strategy" });
+    const second = p.claim()!;
+    assert.equal(second.task, "one");
+    assert.equal(second.version, first.version);
+    p.receive(second.run, { outcome: "failed", error: "same failure" }, undefined, "started");
+    const latest = p.state().approvals.find((a) => a.task === "one" && a.kind === "quality" && !a.decision)!;
+    assert.ok(latest);
+    p.receive(
+      old.run,
+      { outcome: "done" },
+      { retry: true, change: "obsolete diagnosis", report: "same old error" },
+      "started",
+    );
+    assert.equal(p.state().attempts.find((a) => a.run === old.run)?.status, "done");
+    assert.equal(p.state().tasks[0].problem, "same failure");
+    assert.equal(p.state().approvals.find((a) => a.id === latest.id)?.decision, undefined);
+    assert.equal(p.claim(), undefined);
+  }));
+
 test("waiting for combined code validation is an owner action, not a manager-answer deadlock", () =>
   fixture((p, root) => {
     const repository = join(root, "repo");

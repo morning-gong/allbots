@@ -1246,7 +1246,9 @@ export class Project {
       requireThat(words(change) && !s.config.direct && s.status !== "accepted", "更换经理需要理由和未完成的经理项目");
       if (!sourceInput(s, source, "manager", { data: { id, change } })) return;
       requireThat(
-        !s.attempts.some((a) => [PLAN, FINAL].includes(a.task) && a.status !== "done"),
+        !s.attempts.some(
+          (a) => ([PLAN, FINAL, TRIAGE].includes(a.task) || a.task.startsWith("@triage:")) && a.status !== "done",
+        ),
         "经理尝试还未确认，先核实原会话",
       );
       const prior = s.attempts.findLast((a) => [PLAN, FINAL].includes(a.task));
@@ -1300,6 +1302,9 @@ export class Project {
       if (triage) {
         const key = "@triage:" + triage.id;
         const manager = route(s, s.config.manager);
+        const failed = s.attempts.findLast(
+          (a) => a.task === triage.id && a.version === triage.version && a.status === "done",
+        );
         if (!hold(s, key) && this.reserve(s, manager, key)) {
           const attempt: Attempt = {
             run: s.attempts.length + 1,
@@ -1317,6 +1322,8 @@ export class Project {
               task: triage.id,
               outputs: triage.outputs,
               prior: s.attempts.findLast((a) => a.task === triage.id)?.report,
+              failedRun: failed?.run,
+              failedRoute: failed?.route.id,
             }),
           };
           s.attempts.push(attempt);
@@ -1575,11 +1582,12 @@ export class Project {
       }
     });
   }
-  uncertain(run: number, result: Result) {
+  uncertain(run: number, result: Result, launch?: Attempt["launch"]) {
     this.change((s) => {
       const a = s.attempts.find((item) => item.run === run);
       if (a && a.status !== "done") {
         a.status = "unknown";
+        a.launch = a.launch === "started" ? "started" : (launch ?? a.launch);
         a.result = {
           ...result,
           session: result.session ?? a.result?.session,
@@ -1791,7 +1799,7 @@ export class Project {
           session: result.session ?? a.result?.session,
           usage: mergeUsage(result.usage, a.result?.usage),
         };
-        a.launch = launch ?? a.launch;
+        a.launch = a.launch === "started" ? "started" : (launch ?? a.launch);
         return;
       }
       result = normalized.result;
@@ -1803,7 +1811,7 @@ export class Project {
         session: result.session ?? a.result?.session,
         usage: mergeUsage(result.usage, a.result?.usage),
       };
-      a.launch = launch ?? a.launch;
+      a.launch = a.launch === "started" ? "started" : (launch ?? a.launch);
       const body = object(payload) ? payload : {};
       if (words(body.report)) a.report = body.report.slice(0, 2000);
       if (launch === "not-started" && proof && a.task === PLAN) {
@@ -1814,11 +1822,18 @@ export class Project {
       if (a.task.startsWith("@ask:")) return;
       if (a.task.startsWith("@triage:")) {
         const task = s.tasks.find((t) => t.id === a.task.slice("@triage:".length));
+        const context = JSON.parse(a.input) as { problem?: string; failedRun?: number; failedRoute?: string };
+        const latest = task && s.attempts.findLast((item) => item.task === task.id && item.version === task.version);
         if (
           task &&
           task.version === a.version &&
           task.problem &&
-          task.problem === JSON.parse(a.input).problem &&
+          task.problem === context.problem &&
+          context.failedRun !== undefined &&
+          latest?.run === context.failedRun &&
+          latest.route.id === context.failedRoute &&
+          task.route === context.failedRoute &&
+          usedCalls(s, task) < (task.maxCalls ?? 2) &&
           s.approvals.some((item) => item.task === task.id && item.kind === "quality" && !item.decision) &&
           !s.attempts.some((item) => item.task === task.id && item.status !== "done") &&
           !task.cancelled &&
