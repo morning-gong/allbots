@@ -5,12 +5,12 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
 import { privateDirectory } from "../../host/files.ts";
 import type { Job } from "../../protocol/job.ts";
-import { chargedTokens, type Result } from "../../protocol/validate.ts";
+import { chargedTokens, mergeUsage, type Result } from "../../protocol/validate.ts";
 import { createWorker } from "../../worker/worker.ts";
 import { extractPayload } from "./handoff.ts";
 import { questionnaire, readDraft, withIntakeLock } from "./intake.ts";
 import { Project, type Config, type Route, type Task } from "./project.ts";
-import { recoverAttempt } from "./recovery.ts";
+import { inspectAttempt } from "./recovery.ts";
 import { capability, resolveRoutes } from "./run.ts";
 
 export type GoalEnvelope = Omit<Config, "tasks" | "direct" | "directTriage"> & {
@@ -38,6 +38,7 @@ type Draft = {
   at?: string;
   candidate?: Candidate;
   result?: Result;
+  planningLaunch?: "started" | "unconfirmed" | "not-started";
   error?: string;
 };
 const file = (root: string) => join(root, "goal-intake.json");
@@ -311,6 +312,7 @@ function view(d: Draft, root: string) {
     acceptance: d.envelope.acceptance,
     routes: d.envelope.routes.map(({ id, app, model, use, pool }) => ({ id, app, model, use, pool })),
     ...(d.result && { planningUsage: d.result.usage ?? "unknown" }),
+    ...(d.planningLaunch && { planningLaunch: d.planningLaunch }),
     ...(!stale && d.state === "awaiting-confirmation" && d.candidate
       ? {
           revision: d.candidate.approval.revision,
@@ -386,10 +388,23 @@ function verified(root: string, authorization: string) {
   );
   return d;
 }
-function finish(root: string, authorization: string, result: Result, value: unknown, uncertain = false) {
+function finish(
+  root: string,
+  authorization: string,
+  result: Result,
+  value: unknown,
+  uncertain = false,
+  launch?: Draft["planningLaunch"],
+) {
   return withIntakeLock(root, () => {
     const d = verified(root, authorization);
     if (d.state !== "claimed" && d.state !== "unknown") return d;
+    result = {
+      ...result,
+      session: result.session ?? d.result?.session,
+      usage: mergeUsage(result.usage, d.result?.usage),
+    };
+    d.planningLaunch = d.planningLaunch === "started" ? "started" : (launch ?? d.planningLaunch);
     if (uncertain) {
       const next: Draft = {
         ...d,
@@ -464,8 +479,24 @@ export async function planGoal(root: string, authorization: string) {
   if (!claim.fresh) {
     // A later caller can prove completion from the durable output, but can never launch another planner.
     if (d.state === "claimed" || d.state === "unknown") {
-      const receipt = await recoverAttempt(join(runs, "1-1"), { task: "@plan", route, input: "{}" }, extractPayload);
-      if (receipt) return view(finish(root, authorization, receipt.result, receipt.payload), root);
+      const inspected = await inspectAttempt(join(runs, "1-1"), { task: "@plan", route, input: "{}" }, extractPayload);
+      if (inspected.receipt)
+        return view(
+          finish(
+            root,
+            authorization,
+            inspected.receipt.result,
+            inspected.receipt.payload,
+            false,
+            inspected.receipt.launch,
+          ),
+          root,
+        );
+      if (inspected.observation)
+        return view(
+          finish(root, authorization, inspected.observation.result, undefined, true, inspected.observation.launch),
+          root,
+        );
       return bindingCurrent(root, d)
         ? { ...view(d, root), status: "unknown", error: "No authoritative planning receipt yet; do not replay" }
         : view(d, root);
@@ -497,14 +528,30 @@ export async function planGoal(root: string, authorization: string) {
         runs,
         excludedEnv: /^(OPENAI|ANTHROPIC|GOOGLE|GEMINI|AGY)_(API_KEY|BASE_URL|AUTH_TOKEN|API_BASE)$/i,
         async complete(_run, _token, result, evidence) {
-          const recovered = await recoverAttempt(
+          const inspected = await inspectAttempt(
             join(runs, "1-1"),
             { task: "@plan", route, input: "{}" },
             extractPayload,
             { result, launch: evidence.launch, uncertain: evidence.uncertain },
           );
-          if (recovered) finish(root, authorization, recovered.result, recovered.payload);
-          else finish(root, authorization, { ...result, outcome: "nothing" }, undefined, true);
+          if (inspected.receipt)
+            finish(
+              root,
+              authorization,
+              inspected.receipt.result,
+              inspected.receipt.payload,
+              false,
+              inspected.receipt.launch,
+            );
+          else
+            finish(
+              root,
+              authorization,
+              inspected.observation?.result ?? { ...result, outcome: "nothing" },
+              undefined,
+              true,
+              inspected.observation?.launch,
+            );
           settled = true;
           return undefined;
         },
