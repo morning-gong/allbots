@@ -4,7 +4,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Project, type Config, type Route, type Task } from "../plugins/project-manager/project.ts";
+import {
+  Project,
+  type ApprovedPlanning,
+  type Config,
+  type Route,
+  type Task,
+} from "../plugins/project-manager/project.ts";
 import type { ModelRoutingPolicy, RoutingCapability } from "../plugins/project-manager/model-routing.ts";
 
 const owner = { entry: "owner", actor: "owner", id: "start" };
@@ -60,7 +66,7 @@ const policy: ModelRoutingPolicy = {
     strong: { acceptedRate: 0.95, latencyMs: 3000, tokens: 2000 },
   },
 };
-function fixture(tasks = [task("alpha"), task("beta")], opts: Partial<Config> = {}) {
+function fixture(tasks = [task("alpha"), task("beta")], opts: Partial<Config> = {}, caps?: ApprovedPlanning["caps"]) {
   const root = mkdtempSync(join(tmpdir(), "model-routing-runtime-"));
   let project = new Project(root);
   const config: Config = {
@@ -76,16 +82,32 @@ function fixture(tasks = [task("alpha"), task("beta")], opts: Partial<Config> = 
     modelRouting: policy,
     ...opts,
   };
-  project.create(config, owner);
-  const plan = project.claim()!;
-  assert.equal(plan.task, "@plan");
-  assert.equal(plan.route.id, "manager");
-  project.receive(
-    plan.run,
-    { outcome: "done" },
-    { tasks: tasks.map((t) => ({ id: t.id, route: t.allowedRoutes![0], reason: "initial owner policy route" })) },
-    "started",
-  );
+  const assignments = tasks.map((t) => ({
+    id: t.id,
+    route: t.allowedRoutes![0],
+    reason: "initial owner policy route",
+  }));
+  if (caps) {
+    const revision = "a".repeat(64);
+    project.create(
+      config,
+      { ...owner, id: revision },
+      {
+        route: manager,
+        result: { outcome: "done" },
+        at: new Date().toISOString(),
+        revision,
+        assignments,
+        caps,
+      },
+    );
+  } else {
+    project.create(config, owner);
+    const plan = project.claim()!;
+    assert.equal(plan.task, "@plan");
+    assert.equal(plan.route.id, "manager");
+    project.receive(plan.run, { outcome: "done" }, { tasks: assignments }, "started");
+  }
   const close = () => {
     project.close();
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
@@ -110,6 +132,8 @@ const success = (
   a: NonNullable<ReturnType<Project["claim"]>>,
   usage?: { input?: number; output?: number; partial?: ("input" | "output")[] },
 ) => p.receive(a.run, { outcome: "done", usage }, { artifact: { [a.task + ".txt"]: "pass" } }, "started");
+const pendingBudget = (p: Project, id: string) =>
+  p.state().approvals.find((a) => a.task === id && a.kind === "budget" && !a.decision);
 
 test("opt-in routing is atomic, explicit offline fixtures are never normal dispatch, and a successful active run is not replaced", () => {
   const f = fixture();
@@ -358,6 +382,205 @@ test("owner can recalibrate or disable only at an idle authoritative boundary wi
       f.p.state().tasks.map((t) => t.accepted),
       delivery,
     );
+  } finally {
+    f.close();
+  }
+});
+
+test("routed call approval binds the pinned producer rather than the current route and stops at the original cap", () => {
+  const f = fixture(
+    [{ ...task("alpha", ["fast"]), maxCalls: 1 }],
+    { pools: { management: 5, fast: 1, strong: 8 } },
+    { maxTasks: 3, maxTaskCalls: 1, pools: { management: 5, fast: 2, strong: 8 } },
+  );
+  try {
+    f.caps();
+    success(f.p, f.p.claim(fixtureOptions)!, { input: 40, output: 20 });
+    f.p.addTask({ ...owner, id: "add-beta" }, { ...task("beta", ["strong", "fast"]), maxCalls: 1 }, "strong");
+    f.p.requestRoute({ ...owner, id: "pin-beta" }, "beta", 1, "fast", "owner selected fast");
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    const gate = pendingBudget(f.p, "beta")!;
+    assert.equal(f.p.state().tasks[1].route, "strong");
+    assert.equal(gate.routingBudget?.routeId, "fast");
+    assert.equal(gate.routingBudget?.taskVersion, 1);
+    assert.match(gate.question, /beta v1.*fast/);
+    const evidence = gate.evidence as { pool: string; dimension: string; deficit: number; authorizedCeiling: number };
+    assert.deepEqual(
+      [evidence.pool, evidence.dimension, evidence.deficit, evidence.authorizedCeiling],
+      ["fast", "calls", 1, 2],
+    );
+    assert.equal(f.p.state().budget.fast.limit, 1, "owner has not approved an increase yet");
+    f.refresh();
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    assert.equal(pendingBudget(f.p, "beta")?.id, gate.id);
+    f.p.decide({ ...owner, id: "approve-beta" }, gate.id, "increase", fixtureOptions);
+    assert.equal(f.p.state().budget.fast.limit, 2);
+    assert.equal(f.p.state().budget.strong.limit, 8, "never increase the old route's pool");
+    const b = f.p.claim(fixtureOptions)!;
+    assert.equal(b.route.id, "fast");
+    success(f.p, b, { input: 40, output: 20 });
+    f.p.addTask({ ...owner, id: "add-gamma" }, { ...task("gamma", ["fast"]), maxCalls: 1 }, "fast");
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    const hard = pendingBudget(f.p, "gamma")!;
+    assert.equal(hard.routingBudget?.routeId, "fast");
+    assert.equal(hard.recommendation, "pause");
+    assert.deepEqual(
+      hard.options.map((o) => o.id),
+      ["pause"],
+    );
+    assert.equal((hard.evidence as { hardCeiling: boolean }).hardCeiling, true);
+    assert.throws(() => f.p.decide({ ...owner, id: "illegal-gamma" }, hard.id, "increase", fixtureOptions));
+    f.p.decide({ ...owner, id: "pause-gamma" }, hard.id, "pause", fixtureOptions);
+    assert.equal(f.p.state().budget.fast.limit, 2);
+    assert.equal(f.p.state().tasks[2].paused, true);
+  } finally {
+    f.close();
+  }
+});
+
+test("a predicted token shortage requests only the actual estimated missing tokens, not the default reserve", () => {
+  const f = fixture([task("alpha", ["fast"])], { tokenBudgets: { fast: { limit: 1200, reserve: 100 } } });
+  try {
+    f.caps();
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    const gate = pendingBudget(f.p, "alpha")!;
+    assert.equal(gate.routingBudget?.tokenReservation, 1500);
+    const e = gate.evidence as { dimension: string; deficit: number; reserve: number; tokenReservation: number };
+    assert.deepEqual([e.dimension, e.deficit, e.reserve, e.tokenReservation], ["tokens", 300, 100, 1500]);
+    const increase = gate.options.find((o) => o.id === "increase")!;
+    assert.equal(increase.calls, 0);
+    assert.equal(increase.tokens, 300);
+    assert.equal(f.p.state().budget.fast.tokenBudget?.limit, 1200);
+    f.p.decide({ ...owner, id: "tokens-owner" }, gate.id, "increase", fixtureOptions);
+    assert.equal(f.p.state().budget.fast.tokenBudget?.limit, 1500);
+    const a = f.p.claim(fixtureOptions)!;
+    assert.equal(a.tokenReservation, 1500);
+    assert.equal(f.p.state().budget.fast.tokenBudget?.reserved, 1500);
+  } finally {
+    f.close();
+  }
+});
+
+test("a predicted token shortage cannot exceed the approved planning token ceiling or justify an increase on quality failure", () => {
+  const tokenBudgets = { fast: { limit: 1200, reserve: 100 } };
+  const hard = fixture(
+    [{ ...task("alpha", ["fast"]), maxCalls: 1 }],
+    { tokenBudgets },
+    {
+      maxTasks: 2,
+      maxTaskCalls: 1,
+      pools: { management: 5, fast: 8, strong: 8 },
+      tokenBudgets,
+    },
+  );
+  try {
+    hard.caps();
+    assert.equal(hard.p.claim(fixtureOptions), undefined);
+    const gate = pendingBudget(hard.p, "alpha")!;
+    assert.equal(gate.routingBudget?.tokenReservation, 1500);
+    assert.equal(gate.recommendation, "pause");
+    assert.deepEqual(
+      gate.options.map((o) => o.id),
+      ["pause"],
+    );
+    assert.equal(hard.p.state().budget.fast.tokenBudget?.limit, 1200);
+  } finally {
+    hard.close();
+  }
+  const f = fixture([task("alpha", ["fast"])], {
+    tokenBudgets,
+    modelRouting: { ...policy, priors: { ...policy.priors, fast: { ...policy.priors!.fast, acceptedRate: 0.1 } } },
+  });
+  try {
+    f.caps();
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    assert.ok(f.p.state().tasks[0].routing?.reasons.includes("pool-tokens"));
+    assert.ok(f.p.state().tasks[0].routing?.reasons.includes("quality-floor"));
+    assert.equal(pendingBudget(f.p, "alpha"), undefined);
+    f.caps([{ ...capability(fast), cash: "unknown" }]);
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    assert.equal(pendingBudget(f.p, "alpha"), undefined);
+  } finally {
+    f.close();
+  }
+});
+
+test("another eligible route supersedes a budget request while the first attempt is still running", () => {
+  const f = fixture([task("alpha", ["fast"]), task("beta")], { tokenBudgets: { fast: { limit: 2500, reserve: 100 } } });
+  try {
+    f.caps([capability(fast)]);
+    const a = f.p.claim(fixtureOptions)!;
+    assert.equal(a.task, "alpha");
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    const gate = pendingBudget(f.p, "beta")!;
+    assert.equal((gate.evidence as { deficit: number }).deficit, 500);
+    f.caps();
+    const b = f.p.claim(fixtureOptions)!;
+    assert.equal(b.task, "beta");
+    assert.equal(b.route.id, "strong");
+    assert.equal(f.p.state().attempts.find((x) => x.run === a.run)?.status, "reserved");
+    assert.equal(f.p.state().approvals.find((x) => x.id === gate.id)?.decision, "superseded");
+    assert.throws(() => f.p.decide({ ...owner, id: "late" }, gate.id, "increase", fixtureOptions));
+    assert.equal(f.p.state().budget.fast.tokenBudget?.limit, 2500);
+  } finally {
+    f.close();
+  }
+});
+
+test("owner decisions recheck eligibility and exact version without waiting for another scheduler claim", () => {
+  const f = fixture([task("alpha")], { tokenBudgets: { fast: { limit: 1200, reserve: 100 } } });
+  try {
+    f.caps([capability(fast)]);
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    const gate = pendingBudget(f.p, "alpha")!;
+    f.caps();
+    assert.throws(() => f.p.decide({ ...owner, id: "obsolete" }, gate.id, "increase", fixtureOptions), /stale/i);
+    assert.equal(f.p.state().approvals.find((a) => a.id === gate.id)?.decision, "superseded");
+    assert.equal(f.p.state().budget.fast.tokenBudget?.limit, 1200);
+    assert.equal(f.p.claim(fixtureOptions)?.route.id, "strong");
+  } finally {
+    f.close();
+  }
+  const stale = fixture([task("alpha", ["fast"])], { tokenBudgets: { fast: { limit: 1200, reserve: 100 } } });
+  try {
+    stale.caps();
+    stale.p.claim(fixtureOptions);
+    const old = pendingBudget(stale.p, "alpha")!;
+    stale.p.update({ ...owner, id: "revision" }, "alpha", 1, { goal: "new version", outputs: task("alpha").outputs });
+    assert.throws(() => stale.p.decide({ ...owner, id: "stale-version" }, old.id, "increase", fixtureOptions));
+    stale.p.claim(fixtureOptions);
+    assert.equal(pendingBudget(stale.p, "alpha")?.routingBudget?.taskVersion, 2);
+    assert.equal(stale.p.state().budget.fast.tokenBudget?.limit, 1200);
+  } finally {
+    stale.close();
+  }
+});
+
+test("a routed budget hold does not block unrelated work or let an offline decision bypass normal authority", () => {
+  const f = fixture([task("alpha", ["fast"]), task("beta", ["strong"])], {
+    tokenBudgets: { fast: { limit: 1200, reserve: 100 } },
+  });
+  try {
+    f.caps();
+    const b = f.p.claim(fixtureOptions)!;
+    assert.equal(b.task, "beta", "alpha's budget approval must not withhold another producer");
+    const alphaGate = pendingBudget(f.p, "alpha")!;
+    assert.equal(alphaGate.routingBudget?.routeId, "fast");
+    assert.throws(() => f.p.decide({ ...owner, id: "ordinary" }, alphaGate.id, "increase"), /stale/i);
+    assert.equal(f.p.state().budget.fast.tokenBudget?.limit, 1200);
+    assert.equal(pendingBudget(f.p, "alpha"), undefined);
+    assert.equal(f.p.claim(), undefined, "regular claims still cannot authorize offline capabilities");
+    assert.equal(f.p.claim(fixtureOptions), undefined);
+    const next = pendingBudget(f.p, "alpha")!;
+    assert.notEqual(next.id, alphaGate.id);
+    // A new trusted report can invalidate the approval before the next scheduler refresh.
+    f.caps([{ ...capability(fast), available: false }, capability(strong)]);
+    assert.throws(
+      () => f.p.decide({ ...owner, id: "stale-capability" }, next.id, "increase", fixtureOptions),
+      /stale/i,
+    );
+    assert.equal(f.p.state().budget.fast.tokenBudget?.limit, 1200);
+    assert.equal(pendingBudget(f.p, "alpha"), undefined);
   } finally {
     f.close();
   }

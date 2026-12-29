@@ -122,6 +122,12 @@ export type ApprovedPlanning = {
 type Revision = Pick<Task, "goal" | "outputs"> & { input?: string; regenerate?: string[]; dependencies?: string[] };
 export type Source = { entry: string; actor: string; id: string };
 type Input = Source & { at: string; kind: string; task?: string; version?: number; data?: unknown };
+type RoutingBudgetBinding = {
+  routeId: string;
+  taskVersion: number;
+  tokenReservation?: number;
+  basisSha256: string;
+};
 type Approval = {
   id: number;
   kind: "budget" | "conflict" | "quality" | "acceptance" | "idea";
@@ -130,6 +136,8 @@ type Approval = {
   evidence: unknown;
   options: { id: string; quality: string; calls: number; tokens?: number }[];
   recommendation: string;
+  /** A routed producer budget is never reinterpreted as a generic current-route approval. */
+  routingBudget?: RoutingBudgetBinding;
   decision?: string;
 };
 type Retry = { reason: string; change: string };
@@ -1205,9 +1213,19 @@ export class Project {
         "Wait for every active/unconfirmed attempt before changing model routing policy",
       );
       checkConfig({ ...s.config, tasks: s.tasks, modelRouting: policy });
+      const wasRouting = !!s.config.modelRouting;
       if (policy !== undefined) s.config.modelRouting = policy;
       else delete s.config.modelRouting;
       delete s.routingCapabilities;
+      // Pending producer approvals were calculated under the previous routing policy.
+      for (const approval of s.approvals)
+        if (
+          (wasRouting || policy !== undefined) &&
+          approval.kind === "budget" &&
+          !approval.decision &&
+          s.tasks.some((t) => t.id === approval.task)
+        )
+          approval.decision = "superseded";
       for (const task of s.tasks) {
         delete task.routing;
         delete task.pendingRoute;
@@ -1507,13 +1525,27 @@ export class Project {
       evaluate(s);
     });
   }
-  decide(source: Source, id: number, decision: string) {
+  decide(source: Source, id: number, decision: string, routingOptions: RoutingOptions = {}) {
     const fresh = this.change((s) => {
       const approval = s.approvals.find((a) => a.id === id);
       requireThat(approval && approval.options.some((o) => o.id === decision), "审批编号或决定无效");
       if (!sourceInput(s, source, "decision", { task: approval.task, data: { id, decision } })) return;
       requireThat(approval.kind !== "idea", "Use idea-decision with the exact current proposal SHA");
       requireThat(!approval.decision, "此审批已结束");
+      if (
+        approval.kind === "budget" &&
+        (approval.routingBudget || (s.config.modelRouting && s.tasks.some((t) => t.id === approval.task)))
+      ) {
+        // Recheck the exact route, version, prediction and authorization while holding the same write
+        // transaction as the budget increase; a newly eligible alternate makes this request obsolete.
+        const latest = this.routingBudgetApproval(s, approval.task, routingOptions, approval.id);
+        if (!approval.routingBudget || !latest || !this.sameBudgetApproval(approval, latest)) {
+          s.inputs.pop();
+          approval.decision = "superseded";
+          if (latest) approve(s, latest);
+          return "routing-budget-stale";
+        }
+      }
       if (decision === "accept" && s.config.sourceReview) {
         try {
           const binding = s.codeValidation;
@@ -1561,17 +1593,18 @@ export class Project {
       }
       approval.decision = decision;
       if (decision === "increase") {
-        const selected = route(s, roleRoute(s, approval.task));
+        const selected = route(s, approval.routingBudget?.routeId ?? roleRoute(s, approval.task));
         const { pool, deficit, dimension } = approval.evidence as {
           pool: string;
           deficit: number;
           dimension?: "tokens";
         };
         requireThat(pool === selected.pool, "预算池已改变，请重新核对审批");
-        const shortage = this.shortage(s, selected, approval.task);
+        const shortage = this.shortage(s, selected, approval.task, approval.routingBudget?.tokenReservation);
         if (dimension === "tokens") {
           requireThat(s.config.tokenBudgets?.[pool], "Token budget no longer exists");
-          const increase = Math.min(deficit, Math.max(0, shortage.tokenDeficit));
+          const required = approval.routingBudget ? Math.ceil(shortage.tokenDeficit) : shortage.tokenDeficit;
+          const increase = Math.min(deficit, Math.max(0, required));
           if (s.planningCaps)
             requireThat(
               s.config.tokenBudgets[pool].limit + increase <= (s.planningCaps.tokenBudgets?.[pool]?.limit ?? 0),
@@ -1621,6 +1654,10 @@ export class Project {
       if (decision === "revise" && approval.kind === "quality") this.resumeAfterRevise(s, approval, task);
       if (decision !== "pause") evaluate(s);
     });
+    requireThat(
+      fresh !== "routing-budget-stale",
+      "Routing budget approval is stale; review the current recommendation",
+    );
     requireThat(
       fresh !== false,
       "Source/validation evidence changed; register a fresh validation and repeat review before accepting",
@@ -1704,11 +1741,22 @@ export class Project {
       : 0;
     return { pool, deficit, final, tokenDeficit };
   }
-  private budgetApproval(s: State, r: Route, id: string): Omit<Approval, "id" | "decision"> | undefined {
-    const { pool, deficit, final, tokenDeficit } = this.shortage(s, r, id);
+  private budgetApproval(
+    s: State,
+    r: Route,
+    id: string,
+    routingBudget?: RoutingBudgetBinding,
+  ): Omit<Approval, "id" | "decision"> | undefined {
+    const { pool, deficit, final, tokenDeficit } = this.shortage(s, r, id, routingBudget?.tokenReservation);
     const calls = Math.max(0, deficit),
-      tokens = Math.max(0, tokenDeficit);
+      tokens = Math.max(0, routingBudget ? Math.ceil(tokenDeficit) : tokenDeficit);
     if (!calls && !tokens) return;
+    if (
+      routingBudget &&
+      (!Number.isSafeInteger(pool.limit + calls) ||
+        (pool.tokenBudget && !Number.isSafeInteger(pool.tokenBudget.limit + tokens)))
+    )
+      return; // Cannot safely represent the proposed authorization; keep routing blocked.
     const callCap = s.planningCaps?.pools[r.pool];
     const tokenCap = s.planningCaps?.tokenBudgets?.[r.pool]?.limit;
     const callHard = !!calls && callCap !== undefined && pool.limit + calls > callCap;
@@ -1720,6 +1768,11 @@ export class Project {
     const unit = dimension === "tokens" ? "Token" : "次调用";
     const evidence = {
       pool: r.pool,
+      ...(routingBudget && {
+        routeId: routingBudget.routeId,
+        taskVersion: routingBudget.taskVersion,
+        tokenReservation: routingBudget.tokenReservation,
+      }),
       dimension,
       deficit: missing,
       hardCeiling: hard,
@@ -1753,7 +1806,100 @@ export class Project {
         { id: "pause", quality: "保留现有证据和预留，暂停此项", calls: 0 },
       ],
       recommendation: hard ? "pause" : "increase",
+      ...(routingBudget && {
+        routingBudget,
+        question: hard
+          ? `${id} v${routingBudget.taskVersion}: route ${r.id} reached its hard authorized ceiling; pause or seek new authorization.`
+          : `${id} v${routingBudget.taskVersion}: route ${r.id} needs ${missing} additional ${dimension}; approve only this budget increase?`,
+      }),
     };
+  }
+  private sameBudgetApproval(a: Approval, b: Omit<Approval, "id" | "decision">) {
+    return (
+      JSON.stringify(a.routingBudget) === JSON.stringify(b.routingBudget) &&
+      JSON.stringify(a.evidence) === JSON.stringify(b.evidence) &&
+      JSON.stringify(a.options) === JSON.stringify(b.options)
+    );
+  }
+  /** An otherwise verified route can ask to expand an existing pool, never quality/capability/cash authority. */
+  private routingBudgetApproval(
+    s: State,
+    id: string,
+    options: RoutingOptions,
+    ignoreApprovalId?: number,
+  ): Omit<Approval, "id" | "decision"> | undefined {
+    const task = s.tasks.find((t) => t.id === id);
+    if (!s.config.modelRouting || !task || task.problem) return;
+    // Ignore exactly this approval, not other approvals or dynamic idea holds.
+    const view =
+      ignoreApprovalId === undefined ? s : { ...s, approvals: s.approvals.filter((a) => a.id !== ignoreApprovalId) };
+    const decision = routingDecision(view, id, options);
+    if (decision.status !== "blocked") return;
+    const approvals: { approval: Omit<Approval, "id" | "decision">; score: number }[] = [];
+    for (const c of decision.candidates) {
+      if (!c.budget || !c.reasons.length || !c.reasons.every((r) => r === "pool-calls" || r === "pool-tokens"))
+        continue;
+      const selected = route(s, c.routeId);
+      if (!producerAllowed(s.config, task, selected.id)) continue;
+      const amount =
+        c.budget.tokens?.nextReservation ?? (c.tokens.value === undefined ? undefined : Math.ceil(c.tokens.value));
+      if (amount !== undefined && (!Number.isSafeInteger(amount) || amount < 0)) continue;
+      // The pure router computes the objective only for affordable candidates. Do not request an
+      // increase for a candidate that would still fail that finite-objective check afterward.
+      const probability = c.quality.value!;
+      const weights = s.config.modelRouting.weights;
+      const expectedCalls = 1 / probability;
+      const expectedDelay = c.latency.value === undefined ? undefined : c.latency.value * expectedCalls;
+      const expectedTokens = c.tokens.value === undefined ? undefined : c.tokens.value * expectedCalls;
+      const score =
+        weights.calls * expectedCalls +
+        (weights.delayPerSecond * (expectedDelay ?? 0)) / 1000 +
+        (weights.tokensPer1000 * (expectedTokens ?? 0)) / 1000;
+      if (!Number.isFinite(score)) continue;
+      // The current evidence is bound to policy, registration, trusted capability, task route/version,
+      // and prediction. A changed measurement/report needs a fresh owner decision, not silent reuse.
+      const basisSha256 = createHash("sha256")
+        .update(
+          JSON.stringify([
+            s.config.modelRouting,
+            task.route,
+            task.allowedRoutes,
+            task.maxCalls,
+            task.pendingRoute,
+            routeFingerprint(selected),
+            s.routingCapabilities?.find((cap) => cap.route.id === selected.id),
+            c.quality,
+            c.latency,
+            c.tokens,
+            c.budget,
+            s.planningCaps?.pools[selected.pool],
+            s.planningCaps?.tokenBudgets?.[selected.pool],
+          ]),
+        )
+        .digest("hex");
+      const approval = this.budgetApproval(s, selected, id, {
+        routeId: selected.id,
+        taskVersion: task.version,
+        tokenReservation: amount,
+        basisSha256,
+      });
+      if (approval) approvals.push({ approval, score });
+    }
+    // Prefer a recoverable option over a hard-ceiling pause; otherwise keep the current/pinned route
+    // when qualified, then use the same weighted estimate and stable route-ID tie-break.
+    const preferred = task.pendingRoute?.route ?? task.route;
+    return approvals.sort(
+      (a, b) =>
+        Number(b.approval.recommendation === "increase") - Number(a.approval.recommendation === "increase") ||
+        Number(b.approval.routingBudget!.routeId === preferred) -
+          Number(a.approval.routingBudget!.routeId === preferred) ||
+        a.score - b.score ||
+        (a.approval.routingBudget!.routeId < b.approval.routingBudget!.routeId
+          ? -1
+          : a.approval.routingBudget!.routeId > b.approval.routingBudget!.routeId
+            ? 1
+            : 0),
+    )[0]?.approval;
   }
   private reserve(s: State, r: Route, id: string) {
     const approval = this.budgetApproval(s, r, id);
@@ -1890,6 +2036,14 @@ export class Project {
       )
         evaluate(s);
       for (const approval of s.approvals.filter((a) => a.kind === "budget" && !a.decision)) {
+        if (approval.routingBudget || (s.config.modelRouting && s.tasks.some((t) => t.id === approval.task))) {
+          const latest = this.routingBudgetApproval(s, approval.task, options, approval.id);
+          if (!approval.routingBudget || !latest || !this.sameBudgetApproval(approval, latest)) {
+            approval.decision = "superseded";
+            if (latest) approve(s, latest);
+          }
+          continue;
+        }
         const selected = route(s, roleRoute(s, approval.task));
         const latest = this.budgetApproval(s, selected, approval.task);
         if (!latest) approval.decision = "superseded";
@@ -1909,7 +2063,11 @@ export class Project {
         if (!s.config.modelRouting) return this.reserve(s, route(s, t.route!), t.id);
         const decision = routingDecision(s, t.id, options);
         t.routing = routingRecord(decision);
-        if (decision.status !== "recommended" || !decision.selectedRouteId) return false;
+        if (decision.status !== "recommended" || !decision.selectedRouteId) {
+          const approval = this.routingBudgetApproval(s, t.id, options);
+          if (approval) approve(s, approval);
+          return false;
+        }
         const selected = route(s, decision.selectedRouteId);
         const candidate = decision.candidates.find((c) => c.routeId === selected.id && c.eligible);
         if (!candidate || !producerAllowed(s.config, t, selected.id)) return false;
