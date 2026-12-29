@@ -59,7 +59,21 @@ export type MemoryReadRequest = {
 };
 export type MemorySnapshotRequest = { id: string; kind: "snapshot"; revision?: string };
 export type MemoryIndexRequest = { id: string; kind: "index"; targetTask: string; version: number };
-type Request = MemoryReadRequest | MemorySnapshotRequest | MemoryIndexRequest;
+export type MemorySuggestionsRequest = { id: string; kind: "suggestions" };
+type NamedRequest = MemoryReadRequest | MemoryIndexRequest;
+type Request = NamedRequest | MemorySnapshotRequest | MemorySuggestionsRequest;
+function namedRequest(req: Request): req is NamedRequest {
+  return req.kind === "artifact" || req.kind === "source" || req.kind === "index";
+}
+export type MemorySuggestionScope = { task: string; run: number; version: number; route: string };
+export type MemorySuggestion = {
+  id: string;
+  text: string;
+  targetTask: string;
+  version: number;
+  submittedAt: string;
+  mode: "suggestion";
+};
 export type MemoryEvidenceDescriptor = {
   kind: "artifact" | "source";
   task: string;
@@ -90,6 +104,9 @@ export type MemoryAccessCallbacks = {
     version: number;
     includeSource: boolean;
   }) => readonly MemoryEvidenceDescriptor[] | undefined | Promise<readonly MemoryEvidenceDescriptor[] | undefined>;
+  readSuggestions?: (
+    scope: MemorySuggestionScope,
+  ) => readonly MemorySuggestion[] | undefined | Promise<readonly MemorySuggestion[] | undefined>;
 };
 export type MemoryGrant = { url: string; token: string; readerRun: number };
 export type MemoryAuditRecord = {
@@ -290,6 +307,8 @@ const onlyKeys = (value: Record<string, unknown>, fields: string[]) =>
   Object.keys(value).every((key) => fields.includes(key));
 function requestFrom(value: unknown): Request | undefined {
   if (!object(value) || typeof value.id !== "string" || !ID.test(value.id)) return;
+  if (value.kind === "suggestions")
+    return onlyKeys(value, ["id", "kind"]) ? { id: value.id, kind: "suggestions" } : undefined;
   if (value.kind === "snapshot") {
     if (
       !onlyKeys(value, ["id", "kind", "revision"]) ||
@@ -498,9 +517,9 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       scope.hash,
       requestHash,
       req.kind,
-      req.kind === "snapshot" ? null : req.targetTask,
-      named ? req.run : null,
-      req.kind === "snapshot" ? null : req.version,
+      req.kind === "suggestions" ? scope.task : namedRequest(req) ? req.targetTask : null,
+      req.kind === "suggestions" ? scope.run : named ? req.run : null,
+      req.kind === "suggestions" ? scope.version : namedRequest(req) ? req.version : null,
       named ? req.name : null,
       req.kind === "snapshot" ? (req.revision ?? null) : null,
       named ? (req.expectedSha256 ?? null) : null,
@@ -519,10 +538,65 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
   async function fetchData(
     req: Request,
     state: MemoryAccessState,
-    includeSource: boolean,
+    scope: Scope,
     original?: MemoryAuditRecord,
   ): Promise<Outcome> {
     try {
+      if (req.kind === "suggestions") {
+        if (!callbacks.readSuggestions) return failure(404, "unavailable");
+        const found = await callbacks.readSuggestions({
+          task: scope.task,
+          run: scope.run,
+          version: scope.version,
+          route: scope.route,
+        });
+        if (!Array.isArray(found)) return failure(404, "unavailable");
+        if (found.length > 32) return failure(413, "oversize");
+        const list: MemorySuggestion[] = [];
+        const ids = new Set<string>();
+        for (const value of found) {
+          if (
+            !object(value) ||
+            value.targetTask !== scope.task ||
+            value.version !== scope.version ||
+            value.mode !== "suggestion"
+          )
+            return failure(403, "forbidden");
+          if (
+            typeof value.id !== "string" ||
+            !ID.test(value.id) ||
+            ids.has(value.id) ||
+            typeof value.text !== "string" ||
+            !value.text.isWellFormed() ||
+            !value.text.trim() ||
+            /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value.text) ||
+            typeof value.submittedAt !== "string" ||
+            value.submittedAt.length > 64 ||
+            !Number.isFinite(Date.parse(value.submittedAt))
+          )
+            return failure(409, "stale-read");
+          if (bytes(value.text) > 8192) return failure(413, "oversize");
+          ids.add(value.id);
+          list.push({
+            id: value.id,
+            text: value.text,
+            targetTask: scope.task,
+            version: scope.version,
+            submittedAt: value.submittedAt,
+            mode: "suggestion",
+          });
+        }
+        const json = stableJson(list);
+        if (bytes(json) > 128 * 1024) return failure(413, "oversize");
+        return {
+          status: 200,
+          state: "ok",
+          data: list,
+          sha256: digest(json),
+          bytes: bytes(json),
+          responseSha256: digest(json),
+        };
+      }
       if (req.kind === "snapshot") {
         const asked = req.revision ?? original?.resultRevision ?? undefined;
         const value = await callbacks.snapshot(asked);
@@ -548,7 +622,11 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       }
       if (req.kind === "index") {
         if (!callbacks.readIndex) return failure(404, "unavailable");
-        const found = await callbacks.readIndex({ targetTask: req.targetTask, version: req.version, includeSource });
+        const found = await callbacks.readIndex({
+          targetTask: req.targetTask,
+          version: req.version,
+          includeSource: scope.source,
+        });
         if (!Array.isArray(found)) return failure(404, "unavailable");
         if (found.length > 512) return failure(413, "oversize");
         const entries = new Map<string, MemoryEvidenceDescriptor>();
@@ -556,7 +634,7 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
           if (
             !object(item) ||
             (item.kind !== "artifact" && item.kind !== "source") ||
-            (item.kind === "source" && !includeSource) ||
+            (item.kind === "source" && !scope.source) ||
             item.task !== req.targetTask ||
             item.version !== req.version ||
             !positive(item.run) ||
@@ -741,13 +819,10 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     }
     let result: Outcome;
     let target: string | undefined;
-    if (
-      input.kind !== "snapshot" &&
-      (!scope.allowed.has(input.targetTask) || (input.kind === "source" && !scope.source))
-    )
+    if (namedRequest(input) && (!scope.allowed.has(input.targetTask) || (input.kind === "source" && !scope.source)))
       result = failure(403, "forbidden");
-    else if (input.kind !== "snapshot" && !(target = targetStamp(state, input))) result = failure(409, "stale-read");
-    else result = await fetchData(input, state, scope.source, original);
+    else if (namedRequest(input) && !(target = targetStamp(state, input))) result = failure(409, "stale-read");
+    else result = await fetchData(input, state, scope, original);
     // Never hand a response to a grant revoked while an evidence/snapshot callback was running.
     if (closing) {
       respond(res, 503, { ok: false, error: "closed" });
@@ -761,7 +836,7 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       return;
     }
     if (result.state === "ok" && "data" in result) {
-      if (input.kind !== "snapshot" && targetStamp(after, input) !== target) result = failure(409, "stale-read");
+      if (namedRequest(input) && targetStamp(after, input) !== target) result = failure(409, "stale-read");
       else if (containsGrant(stableJson(result.data), after)) result = failure(403, "forbidden");
     }
     const row = original ?? record(scope, input, idHash, requestHash, result);
