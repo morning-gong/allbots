@@ -262,7 +262,14 @@ export default async function projectCommand([action, id, extra, last]: string[]
         throw new Error("入口密钥不正确");
       const data = json(last);
       const source = { entry: extra, actor: localActor(), id: data.id };
-      if (data.kind === "update") project.update(source, data.task, data.version, data.patch);
+      if (data.kind === "idea") {
+        const { kind: _, ...request } = data;
+        return show(project.idea(source, request));
+      } else if (data.kind === "idea-decision") {
+        if (Object.keys(data).some((k) => !["kind", "id", "key", "sha256", "decision"].includes(k)))
+          throw new Error("Invalid idea decision fields");
+        return show(project.ideaDecision(source, data.key, data.sha256, data.decision));
+      } else if (data.kind === "update") project.update(source, data.task, data.version, data.patch);
       else if (data.kind === "add-task") project.addTask(source, data.task, data.route);
       else if (data.kind === "decision") project.decide(source, data.approval, data.decision);
       else if (data.kind === "manager") {

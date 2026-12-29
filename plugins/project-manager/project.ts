@@ -29,6 +29,18 @@ import {
 import { captureSourceEvidence, verifySourceEvidence } from "./source-evidence.ts";
 import { evidenceIndex } from "./memory-evidence.ts";
 import {
+  captureIdeaBasis,
+  dynamicIdeaLimit,
+  ideaBasisCurrent,
+  validateDynamicIntentPolicy,
+  validateManagerIdeaAdvice,
+  validateUserIdea,
+  type DynamicIntentPolicy,
+  type IdeaBasis,
+  type IdeaProposal,
+  type UserIdeaRequest,
+} from "./dynamic-intent.ts";
+import {
   validateMemorySharing,
   storeProjectMemory,
   readProjectMemory,
@@ -80,6 +92,8 @@ export type Config = {
   sourceReview?: true;
   /** Owner opt-in to a bounded shared projection and task-scoped evidence reads. */
   memorySharing?: MemorySharing;
+  /** Explicit owner policy; without it ideas are advisory and automatic task expansion is disabled. */
+  dynamicIntent?: DynamicIntentPolicy;
   tokenBudgets?: Record<string, { limit: number; reserve: number }>;
 };
 export type ApprovedPlanning = {
@@ -100,7 +114,7 @@ export type Source = { entry: string; actor: string; id: string };
 type Input = Source & { at: string; kind: string; task?: string; version?: number; data?: unknown };
 type Approval = {
   id: number;
-  kind: "budget" | "conflict" | "quality" | "acceptance";
+  kind: "budget" | "conflict" | "quality" | "acceptance" | "idea";
   task: string;
   question: string;
   evidence: unknown;
@@ -164,6 +178,21 @@ export type Incident = {
   status: "open" | "triaging" | "resolved" | "human";
   at: string;
 };
+export type IdeaRecord = {
+  key: string;
+  request: UserIdeaRequest;
+  source: Source;
+  basis: IdeaBasis;
+  receivedAt: string;
+  status: "queued" | "reviewing" | "awaiting-decision" | "applied" | "dismissed" | "noted" | "stale" | "failed";
+  targetRun?: number;
+  attempt?: number;
+  proposal?: IdeaProposal;
+  related?: string[];
+  decision?: string;
+  detail?: string;
+  automatic?: { calls: number; task: string };
+};
 type State = {
   config: Config;
   inputs: Input[];
@@ -174,6 +203,7 @@ type State = {
   status: "planning" | "working" | "awaiting-acceptance" | "accepted" | "blocked";
   managerRetry?: Retry;
   questions?: { key: string; text: string; cancelled?: boolean }[];
+  ideas?: IdeaRecord[];
   delivery?: Record<string, string>;
   evidence?: string[];
   review?: boolean;
@@ -335,6 +365,7 @@ function checkConfig(c: Config) {
   }
   checkDependencies(c.tasks);
   validateMemorySharing(c);
+  validateDynamicIntentPolicy(c.dynamicIntent, c);
   validateWorkspace(c);
   requireThat(
     c.sourceReview === undefined ||
@@ -362,7 +393,82 @@ function approve(s: State, input: Omit<Approval, "id" | "decision">) {
 }
 
 function hold(s: State, task: string) {
-  return s.approvals.some((a) => a.task === task && !a.decision);
+  return (
+    s.approvals.some((a) => a.task === task && !a.decision) ||
+    !!s.ideas?.some(
+      (idea) =>
+        (idea.status === "awaiting-decision" && idea.proposal?.affected.includes(task)) ||
+        ([FINAL, ACCEPT].includes(task) && ["queued", "reviewing", "awaiting-decision"].includes(idea.status)),
+    )
+  );
+}
+
+function ideaCounters(s: State) {
+  const used = (s.ideas ?? []).flatMap((i) => (i.automatic ? [i.automatic] : []));
+  return { autoTasks: used.length, autoCalls: used.reduce((sum, i) => sum + i.calls, 0) };
+}
+function refreshIdeas(s: State) {
+  let changed = false;
+  for (const i of s.ideas ?? []) {
+    if (i.status === "awaiting-decision" && !ideaBasisCurrent(i.basis, s)) {
+      i.status = "stale";
+      i.detail = "Task requirements/routes changed after advice; submit a fresh idea for the current contract.";
+      for (const a of s.approvals) if (a.task === i.key && !a.decision) a.decision = "superseded";
+      changed = true;
+    }
+  }
+  return changed;
+}
+function currentSuggestions(s: State, task: string, version: number) {
+  return (s.ideas ?? []).filter(
+    (i) =>
+      i.request.mode === "suggestion" &&
+      i.request.targetTask === task &&
+      i.request.baseVersion === version &&
+      !["dismissed", "stale", "applied"].includes(i.status),
+  );
+}
+function appendTask(s: State, task: Task, routeId: string, reason: string) {
+  requireThat(!s.config.direct && s.status !== "planning", "Cannot add tasks before planning or in direct mode");
+  if (s.planningCaps)
+    requireThat(
+      s.tasks.length < s.planningCaps.maxTasks && (task.maxCalls ?? 2) <= s.planningCaps.maxTaskCalls,
+      "New task exceeds owner-approved planning caps",
+    );
+  const selected = route(s, routeId);
+  requireThat(selected.id !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
+  requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
+  checkConfig({ ...s.config, tasks: [...s.tasks, task] });
+  s.config.tasks.push(task);
+  s.tasks.push({
+    ...task,
+    priority: 0,
+    version: 1,
+    route: selected.id,
+    reason,
+    versions: [{ version: 1, goal: task.goal, outputs: task.outputs }],
+  });
+  for (const a of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision)) a.decision = "superseded";
+  delete s.review;
+  delete s.confirmed;
+  delete s.delivery;
+  delete s.evidence;
+  delete s.codeValidation;
+  s.status = "working";
+}
+function autoIdeaBudgetFits(s: State, task: Task, routeId: string) {
+  const selected = route(s, routeId),
+    pool = tally(s)[selected.pool];
+  const committed = s.tasks
+    .filter((t) => t.route && !t.cancelled && !t.accepted && route(s, t.route).pool === selected.pool)
+    .reduce((sum, t) => sum + Math.max(0, (t.maxCalls ?? 2) - usedCalls(s, t)), 0);
+  const review = s.config.finalReview && route(s, roleRoute(s, FINAL)).pool === selected.pool ? 1 : 0;
+  const total = committed + (task.maxCalls ?? 2) + review;
+  return (
+    pool.spent + pool.reserved + total <= pool.limit &&
+    (!pool.tokenBudget ||
+      pool.tokenBudget.spent + pool.tokenBudget.reserved + total * pool.tokenBudget.reserve <= pool.tokenBudget.limit)
+  );
 }
 
 function tally(s: State) {
@@ -615,6 +721,14 @@ function evaluate(s: State) {
     s.status = "working";
     return;
   }
+  if (s.ideas?.some((i) => ["queued", "reviewing", "awaiting-decision"].includes(i.status))) {
+    // Existing workers can finish, but do not deliver a version while an authenticated new request is unresolved.
+    for (const a of s.approvals) if (a.task === ACCEPT && !a.decision) a.decision = "superseded";
+    delete s.delivery;
+    delete s.evidence;
+    s.status = "working";
+    return;
+  }
   const files = Object.assign({}, ...s.tasks.map((t) => t.accepted)) as Record<string, string>;
   const missing = (s.config.joint ?? []).filter((j) => !files[j.file]?.includes(j.contains));
   if (missing.length) {
@@ -817,6 +931,7 @@ export class Project {
       const before = this.stored();
       const state: State = hydrate(JSON.parse(before));
       const result = step(state);
+      if (refreshIdeas(state)) evaluate(state);
       const after = JSON.stringify(state);
       if (before !== after) {
         this.db.prepare("UPDATE project SET state=? WHERE id=1").run(after);
@@ -947,34 +1062,139 @@ export class Project {
   addTask(source: Source, task: Task, routeId: string) {
     this.change((s) => {
       if (!sourceInput(s, source, "add-task", { data: { task, routeId } })) return;
-      requireThat(!s.config.direct && s.status !== "planning", "Cannot add tasks before planning or in direct mode");
-      if (s.planningCaps)
-        requireThat(
-          s.tasks.length < s.planningCaps.maxTasks && (task.maxCalls ?? 2) <= s.planningCaps.maxTaskCalls,
-          "New task exceeds owner-approved planning caps",
-        );
-      const selected = route(s, routeId);
-      requireThat(selected.id !== s.config.reviewRoute, "A reviewer-only route cannot produce artifacts");
-      requireThat(!task.allowedRoutes || task.allowedRoutes.includes(selected.id), "Route not permitted");
-      checkConfig({ ...s.config, tasks: [...s.tasks, task] });
-      s.config.tasks.push(task);
-      s.tasks.push({
-        ...task,
-        priority: 0,
-        version: 1,
-        route: selected.id,
-        reason: "Owner added task",
-        versions: [{ version: 1, goal: task.goal, outputs: task.outputs }],
-      });
-      for (const approval of s.approvals.filter((a) => [FINAL, ACCEPT].includes(a.task) && !a.decision))
-        approval.decision = "superseded";
-      delete s.review;
-      delete s.confirmed;
-      delete s.delivery;
-      delete s.evidence;
-      delete s.codeValidation;
-      s.status = "working";
+      appendTask(s, task, routeId, "Owner added task");
       evaluate(s);
+    });
+  }
+  idea(source: Source, request: UserIdeaRequest) {
+    return this.change((s) => {
+      requireThat(request && request.id === source.id, "Idea input ID must match its authenticated source ID");
+      const list = (s.ideas ??= []);
+      if (!sourceInput(s, source, "idea", { task: request.targetTask, version: request.baseVersion, data: request })) {
+        const old = list.find((i) => i.source.entry === source.entry && i.source.id === source.id);
+        requireThat(old, "Previously registered idea is unavailable");
+        return old;
+      }
+      const validated = validateUserIdea(request, s);
+      requireThat(list.length < dynamicIdeaLimit(s.config.dynamicIntent), "Project idea limit reached");
+      const now = new Date().toISOString();
+      const previous = (validated.supersedes ?? []).map((id) => {
+        const matches = list.filter((i) => i.request.id === id || i.key === id);
+        requireThat(matches.length === 1, "Superseded idea must resolve to one existing authenticated input");
+        const i = matches[0];
+        requireThat(
+          i.request.targetTask === validated.targetTask,
+          "An unrelated target is not superseded by a newer input",
+        );
+        return i;
+      });
+      for (const i of previous) {
+        if (["queued", "reviewing", "awaiting-decision", "noted", "failed"].includes(i.status)) {
+          i.status = "stale";
+          i.detail = "Superseded by an explicit authenticated replacement.";
+          for (const a of s.approvals) if (a.task === i.key && !a.decision) a.decision = "superseded";
+        }
+      }
+      const active =
+        validated.mode === "suggestion" &&
+        s.attempts.findLast(
+          (a) => a.task === validated.targetTask && a.version === validated.baseVersion && a.status === "reserved",
+        );
+      if (validated.mode === "suggestion") {
+        const peers = currentSuggestions(s, validated.targetTask!, validated.baseVersion!);
+        requireThat(
+          Buffer.byteLength(validated.text) <= 8192 &&
+            peers.length < 32 &&
+            peers.reduce((n, i) => n + Buffer.byteLength(i.request.text), 0) + Buffer.byteLength(validated.text) <=
+              96 * 1024,
+          "Target suggestion queue exceeds bounded delivery size",
+        );
+      }
+      const item: IdeaRecord = {
+        key: `@idea:${list.length + 1}`,
+        request: validated,
+        source,
+        basis: captureIdeaBasis(s, validated.targetTask),
+        receivedAt: now,
+        status: "queued",
+        ...(active && { targetRun: active.run }),
+      };
+      list.push(item);
+      evaluate(s);
+      return item;
+    });
+  }
+  suggestions(scope: { task: string; run: number; version: number; route: string }) {
+    const s = this.read();
+    const t = s.tasks.find((t) => t.id === scope.task);
+    const a = s.attempts.find((a) => a.run === scope.run);
+    if (
+      !t ||
+      !a ||
+      a.task !== scope.task ||
+      a.status !== "reserved" ||
+      a.version !== scope.version ||
+      t.version !== scope.version ||
+      a.route.id !== scope.route ||
+      t.route !== scope.route ||
+      t.cancelled ||
+      t.paused
+    )
+      return [];
+    return currentSuggestions(s, scope.task, scope.version)
+      .filter((i) => i.targetRun === undefined || i.targetRun === scope.run)
+      .map((i) => ({
+        id: i.key.slice(1),
+        text: i.request.text,
+        targetTask: scope.task,
+        version: scope.version,
+        submittedAt: i.receivedAt,
+        mode: "suggestion" as const,
+      }));
+  }
+  ideaDecision(source: Source, key: string, sha256: string, decision: string) {
+    return this.change((s) => {
+      const item = s.ideas?.find((i) => i.key === key);
+      requireThat(item && item.proposal, "Unknown idea proposal");
+      if (!sourceInput(s, source, "idea-decision", { task: key, data: { sha256, decision } })) return item;
+      requireThat(
+        item.status === "awaiting-decision" && item.proposal.sha256 === sha256 && ideaBasisCurrent(item.basis, s),
+        "Idea proposal is stale or not the exact current hash",
+      );
+      const approval = s.approvals.find((a) => a.task === key && a.kind === "idea" && !a.decision);
+      requireThat(approval && approval.options.some((o) => o.id === decision), "Unregistered idea decision");
+      if (decision === "dismiss") {
+        item.status = "dismissed";
+        item.decision = decision;
+        approval.decision = decision;
+        evaluate(s);
+        return item;
+      }
+      const checked = validateManagerIdeaAdvice(item.proposal.advice, item.request, item.basis, s, ideaCounters(s));
+      requireThat(checked.sha256 === sha256, "Idea proposal changed");
+      const advice = checked.advice;
+      if (advice.action === "add" && decision === "adopt")
+        appendTask(s, advice.newTask, advice.route, "Owner approved dynamic idea " + key);
+      else if (advice.action === "revise" && decision === "adopt")
+        revise(
+          s,
+          s.tasks.find((t) => t.id === advice.task)!,
+          advice.patch,
+        );
+      else if (advice.action === "conflict") {
+        const chosen = advice.options.find((o) => o.id === decision);
+        requireThat(chosen, "Choose an exact conflict resolution");
+        revise(
+          s,
+          s.tasks.find((t) => t.id === chosen.task)!,
+          chosen.patch,
+        );
+      } else throw new Error("Invalid idea decision");
+      item.status = "applied";
+      item.decision = decision;
+      approval.decision = decision;
+      evaluate(s);
+      return item;
     });
   }
   note(source: Source, data: string) {
@@ -1036,6 +1256,7 @@ export class Project {
       const approval = s.approvals.find((a) => a.id === id);
       requireThat(approval && approval.options.some((o) => o.id === decision), "审批编号或决定无效");
       if (!sourceInput(s, source, "decision", { task: approval.task, data: { id, decision } })) return;
+      requireThat(approval.kind !== "idea", "Use idea-decision with the exact current proposal SHA");
       requireThat(!approval.decision, "此审批已结束");
       if (decision === "accept" && s.config.sourceReview) {
         try {
@@ -1114,6 +1335,13 @@ export class Project {
       const task = s.tasks.find((t) => t.id === approval.task);
       if (decision === "pause" && task) task.paused = true;
       if (decision === "pause" && !task) {
+        const idea = s.ideas?.find((i) => i.key === approval.task && i.status === "queued");
+        if (idea) {
+          idea.status = "dismissed";
+          idea.detail = "Owner paused the advisory budget";
+          evaluate(s);
+          return;
+        }
         const triageTask = approval.task.startsWith("@triage:")
           ? s.tasks.find((t) => t.id === approval.task.slice("@triage:".length))
           : undefined;
@@ -1297,7 +1525,9 @@ export class Project {
       if (!sourceInput(s, source, "manager", { data: { id, change } })) return;
       requireThat(
         !s.attempts.some(
-          (a) => ([PLAN, FINAL, TRIAGE].includes(a.task) || a.task.startsWith("@triage:")) && a.status !== "done",
+          (a) =>
+            ([PLAN, FINAL, TRIAGE].includes(a.task) || a.task.startsWith("@triage:") || a.task.startsWith("@idea:")) &&
+            a.status !== "done",
         ),
         "经理尝试还未确认，先核实原会话",
       );
@@ -1317,6 +1547,82 @@ export class Project {
   private finalVersion(s: State) {
     return s.tasks.reduce((n, t) => n + t.version, 0);
   }
+  private claimIdea(s: State): Attempt | undefined {
+    if (s.status === "planning" || s.attempts.some((a) => a.task.startsWith("@") && a.status !== "done")) return;
+    let stale = false;
+    for (const item of s.ideas ?? []) {
+      if (item.status !== "queued" || hold(s, item.key)) continue;
+      const target = item.request.targetTask && s.tasks.find((t) => t.id === item.request.targetTask);
+      if (item.request.targetTask && (!target || target.cancelled || target.version !== item.request.baseVersion)) {
+        item.status = "stale";
+        item.detail = "The specified target version changed before manager dispatch.";
+        stale = true;
+        continue;
+      }
+      const manager = route(s, s.config.manager);
+      if (!this.reserve(s, manager, item.key)) continue;
+      item.basis = captureIdeaBasis(s, item.request.targetTask);
+      item.status = "reviewing";
+      const related = (s.ideas ?? [])
+        .filter(
+          (i) =>
+            i.key !== item.key &&
+            i.status !== "dismissed" &&
+            i.request.targetTask !== undefined &&
+            i.request.baseVersion === s.tasks.find((t) => t.id === i.request.targetTask)?.version,
+        )
+        .slice(-8);
+      item.related = related.map((i) => i.key);
+      const attempt: Attempt = {
+        run: s.attempts.length + 1,
+        task: item.key,
+        version: 1,
+        route: manager,
+        reason: "Assess authenticated user idea; propose but do not execute changes",
+        outputs: [],
+        status: "reserved",
+        at: new Date().toISOString(),
+        dependencyVersions: {},
+        goal: s.config.goal,
+        input: JSON.stringify({
+          idea: item.request,
+          basis: item.basis,
+          related: related.map((i) => ({
+            id: i.request.id,
+            key: i.key,
+            targetTask: i.request.targetTask,
+            baseVersion: i.request.baseVersion,
+            text: i.request.text,
+            receivedAt: i.receivedAt,
+          })),
+          goal: s.config.goal,
+          acceptance: s.config.acceptance,
+          tasks: s.tasks.map((t) => ({
+            id: t.id,
+            version: t.version,
+            goal: t.goal,
+            outputs: t.outputs,
+            dependencies: t.dependencies,
+            allowedRoutes: t.allowedRoutes,
+            route: t.route,
+            cancelled: t.cancelled,
+            accepted: !!t.accepted,
+            workspace: s.config.workspace?.tasks.includes(t.id),
+          })),
+          routes: s.config.routes
+            .filter((r) => r.id !== s.config.reviewRoute)
+            .map(({ id, app, model, pool }) => ({ id, app, model, pool })),
+          pools: tally(s),
+          policy: s.config.dynamicIntent,
+          planningCaps: s.planningCaps,
+        }),
+      };
+      item.attempt = attempt.run;
+      s.attempts.push(attempt);
+      return attempt;
+    }
+    if (stale) evaluate(s);
+  }
   claim() {
     return this.change((s) => {
       if (
@@ -1334,6 +1640,8 @@ export class Project {
           approve(s, latest);
         }
       }
+      const idea = this.claimIdea(s);
+      if (idea) return idea;
       let id: string | undefined;
       let task: Work | undefined;
       const triage =
@@ -1422,7 +1730,11 @@ export class Project {
         if (
           s.attempts.some(
             (a) =>
-              (a.task === PLAN || a.task === FINAL || a.task === TRIAGE || a.task.startsWith("@ask:")) &&
+              (a.task === PLAN ||
+                a.task === FINAL ||
+                a.task === TRIAGE ||
+                a.task.startsWith("@ask:") ||
+                a.task.startsWith("@idea:")) &&
               a.status !== "done",
           )
         )
@@ -1560,8 +1872,8 @@ export class Project {
         goal: task?.goal ?? s.config.goal,
         ...(codeFiles && { codeReviewBinding: s.codeValidation!.proofSha256 }),
         input: task
-          ? JSON.stringify(
-              executorPacket({
+          ? JSON.stringify({
+              ...(executorPacket({
                 preserveFull: selected.use !== "command",
                 taskInput: task.input,
                 dependencies: Object.fromEntries(deps.map((d) => [d.id, d.accepted])),
@@ -1571,8 +1883,16 @@ export class Project {
                 }),
                 upstream: deps.map((d) => upstreamSummary(s, d)),
                 plan: planSummary(s),
+              }) as Record<string, unknown>),
+              ...(currentSuggestions(s, task.id, task.version).length && {
+                ownerSuggestions: currentSuggestions(s, task.id, task.version).map((i) => ({
+                  id: i.key,
+                  text: i.request.text,
+                  submittedAt: i.receivedAt,
+                  note: "Authorized reference; does not change the task contract. Await a confirmed new version for altered requirements.",
+                })),
               }),
-            )
+            })
           : id === FINAL
             ? JSON.stringify(
                 reviewPacket({
@@ -1870,6 +2190,85 @@ export class Project {
         return;
       }
       if (a.task.startsWith("@ask:")) return;
+      if (a.task.startsWith("@idea:")) {
+        const item = s.ideas?.find((i) => i.key === a.task && i.attempt === a.run);
+        if (!item || item.status !== "reviewing") return;
+        if (!ideaBasisCurrent(item.basis, s)) {
+          item.status = "stale";
+          item.detail = "Manager advice arrived for an obsolete contract.";
+          evaluate(s);
+          return;
+        }
+        if (result.outcome !== "done") {
+          item.status = "failed";
+          item.detail = "Advisory turn failed; execution and existing task requirements are unchanged.";
+          evaluate(s);
+          return;
+        }
+        let proposal: IdeaProposal;
+        try {
+          proposal = validateManagerIdeaAdvice(payload, item.request, item.basis, s, ideaCounters(s));
+          requireThat(
+            proposal.advice.action !== "conflict" ||
+              proposal.advice.options.every((o) => !["dismiss", "adopt"].includes(o.id)),
+            "Conflict alternative IDs cannot use reserved decisions",
+          );
+        } catch {
+          item.status = "failed";
+          item.detail = "Invalid or unauthorized manager advice; no task or authority changed.";
+          evaluate(s);
+          return;
+        }
+        const advice = proposal.advice;
+        item.proposal = proposal;
+        if (advice.action === "none") {
+          item.status = "noted";
+          evaluate(s);
+          return;
+        }
+        if (
+          advice.action === "add" &&
+          proposal.autoAddEligible &&
+          autoIdeaBudgetFits(s, advice.newTask, advice.route)
+        ) {
+          appendTask(s, advice.newTask, advice.route, "Owner policy authorized independent dynamic idea " + item.key);
+          item.automatic = { task: advice.newTask.id, calls: advice.newTask.maxCalls ?? 2 };
+          item.status = "applied";
+          item.decision = "automatic-owner-policy";
+          evaluate(s);
+          return;
+        }
+        item.status = "awaiting-decision";
+        const options =
+          advice.action === "conflict"
+            ? advice.options.map((o) => ({ id: o.id, quality: o.reason, calls: 1 }))
+            : [
+                {
+                  id: "adopt",
+                  quality: "Apply the exact proposal after checking current requirements and budget",
+                  calls: advice.action === "add" ? (advice.newTask.maxCalls ?? 2) : 1,
+                },
+              ];
+        approve(s, {
+          kind: "idea",
+          task: item.key,
+          question:
+            "Review the manager's proposed dynamic change; retain unaffected work. Use idea-decision with the exact hash.",
+          evidence: {
+            idea: item.key,
+            sha256: proposal.sha256,
+            affected: proposal.affected,
+            related: item.related,
+            conflictKind: proposal.conflictKind,
+            ownerRequest: item.request,
+            advice,
+          },
+          options: [...options, { id: "dismiss", quality: "Keep existing contract and close this idea", calls: 0 }],
+          recommendation: "dismiss",
+        });
+        evaluate(s);
+        return;
+      }
       if (a.task.startsWith("@triage:")) {
         const task = s.tasks.find((t) => t.id === a.task.slice("@triage:".length));
         const context = JSON.parse(a.input) as { problem?: string; failedRun?: number; failedRoute?: string };
