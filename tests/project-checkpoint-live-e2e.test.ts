@@ -319,7 +319,10 @@ test("active independent workers publish and read one scoped provisional checkpo
     assert.ok(!ownerAudit.stdout.includes(marker));
     assert.ok(!ownerAudit.stdout.includes(secretTail));
     const afterAudit: ReturnType<typeof readMemoryAudit> = JSON.parse(ownerAudit.stdout);
-    assert.deepEqual(afterAudit, readMemoryAudit(root));
+    assert.deepEqual(
+      afterAudit,
+      readMemoryAudit(root).map((row) => ({ ...row })),
+    );
     assert.equal(
       afterAudit.filter((a) => String(a.kind) === "checkpoint-publish" && a.idHash === hash("publish-one")).length,
       1,
