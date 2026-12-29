@@ -14,7 +14,7 @@ const quickStages = [
     expectedTests: 2,
   },
   {
-    title: "Two authenticated entries and live steering",
+    title: "Two authenticated entries and scoped live suggestions",
     description:
       "The owner starts a project; a separate registered entry sends a targeted suggestion and a manager idea while both original workers run.",
     file: "tests/project-dynamic-live-e2e.test.ts",

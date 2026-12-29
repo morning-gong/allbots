@@ -25,7 +25,7 @@ npm run demo
 Or run `node --disable-warning=ExperimentalWarning scripts/offline-project-demo.ts` directly. No installed vendor CLI, model/API key or Gmail login is needed. It executes four existing regression/acceptance fixtures:
 
 1. **Model routing:** real local CLI doubles exercise fast/strong route selection, failure recovery on the next attempt, and call/token accounting without restarting an unaffected peer.
-2. **Two inputs and live steering:** the original owner starts a project; a separately authenticated entry sends a targeted suggestion and a manager idea while the original workers run. An independently bounded task is added without restarting them.
+2. **Two inputs and scoped live suggestions:** the original owner starts a project; a separately authenticated entry sends a targeted suggestion and a manager idea while the original workers run. An independently bounded task is added without restarting them.
 3. **Budget gates:** the persisted Project state-machine fixture checks that an exhausted manager budget does not stall unrelated work, and that auto-add cannot exceed existing commitments.
 4. **Provisional checkpoints:** three concurrent local CLI workers use real loopback HTTP, separate publication/read authorization, precise draft evidence, denial of an unauthorized peer, and expiry after terminal receipt or revocation.
 
