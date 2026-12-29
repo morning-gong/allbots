@@ -26,6 +26,8 @@ export type Turn = {
   program?: string;
   contextFile: string;
   folder: string;
+  /** An isolated turn may grant the CLI access to staged references rather than to the worker's receipt directory. */
+  referenceDir?: string;
 };
 export type Reading = {
   text?: string;

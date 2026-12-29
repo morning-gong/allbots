@@ -116,6 +116,27 @@ node bin/agent-autoloop.ts project export library-drill ./library-drill-delivery
 
 经理失败或需要更换时，提交 `{"id":"change-manager","kind":"manager","route":"agy-flash","change":"按更小的任务范围重新规划"}`。所填路线必须已登记并通过登录检查。
 
+## Project coding worktrees
+
+普通项目仍只交付文本。若要让执行者改同一仓库，在**负责人确认的本机项目配置**中增加下列字段。这里是配置片段：替换为实际的绝对仓库根、`git rev-parse HEAD` 返回的完整提交号、已有任务和路线编号。
+
+```json
+{
+  "workspace": {
+    "repository": "C:/src/my-project",
+    "base": "0123456789abcdef0123456789abcdef01234567",
+    "tasks": ["frontend", "backend"]
+  },
+  "humanAcceptance": true
+}
+```
+
+- 每个列出的任务必须在自己的 `allowedRoutes` 明确列出可编辑路线。现有适配器中支持 `codex`（workspace-write）、`claude`（acceptEdits）、`antigravity`（accept-edits）；这是适配器的本地权限模式，不是对厂商订阅的实测保证。WorkBuddy 禁用工具，通用 command 不能约束编辑模式，这两种都不能用为编码路线。计划、诊断、答疑、复核，以及未列入的任务照常只读，即使与执行者共用一个路线。
+- 项目状态目录放在原仓库之外。每次**新尝试**有独立的工作树和分支，始于同一固定提交，不复制原目录中未提交的改动。重启恢复同一次尝试不切换工作树；新的尝试不会继承上一轮未集成的改动。依赖传递的是验收文本，不会自动叠加 Git 改动。无法验证基线、创建或核对工作树就不启动编码 CLI，不回退到原目录。
+- `project progress <项目>` 的 `worktrees` 按尝试列出 `run/task/version/path/branch/base`。`present` 只是目标位置是否还在，不表示代码已审核。任务的 `outputs` 仍是受检查的文本凭据；经理复核和 `project export` 不会代替源码审核，也不会导出或合并工作树。代码项目须另经人工确认。
+- 在每个 `path` 下运行 `git status --short --untracked-files=all`、`git diff --no-ext-diff <base> --`、`git log --oneline <base>..HEAD`。逐项查看未跟踪文件（不在普通 diff 内），核对是否越出职责，再跑适当测试。确认后只提交选中的文件，按依赖顺序在单独的集成分支手动应用审核过的提交，解决同名文件冲突，并测试组合结果。之后再批准交付。程序不自动合并、推送或清理。需要清理时，在保存有用成果之后显式使用 Git 的 `worktree remove` 和 `branch -d`；不要用强制删除清掉未审改动。
+- 工作树隔离普通相对路径写入，**不是安全沙箱**。Git 对象、配置和引用仍共享；绝对路径、符号链接、插件、工具和其他操作系统权限需要另行限制。只使用可信仓库、可信本机配置和愿意授予上述权限的程序，不为项目提升到 full。
+
 ## 接入下一个 App
 
 使用 `plugins/<名字>/agent.ts` 实现已有 Worker 的命令和结果读取接口。至少要能从官方入口接收提示词、留下稳定的终态、报告真实会话编号，并区分已启动、成功和失败。复用 Worker 的进程监督和持久回执。将官方选择模型和核对订阅登录的探测接入 `plugins/project-manager/run.ts` 的 `capability`，在项目配置登记共享额度池。使用同一个入口完成选型、启动、回收、取消及重启恢复实验，确认缺失的能力仍显示未知。企业 WorkBuddy 已有订阅则先验证其官方 CLI 或已有 Agent 的 ACP 入口以及准确的模型返回，再接入项目调度。

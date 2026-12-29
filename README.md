@@ -116,3 +116,5 @@ allbots 是站在 **数字生命卡兹克（KKKKhazix）** 的 [agent-autoloop](
 仓库保留上游版权声明与 [MIT 许可证](LICENSE)。项目名称及第三方服务名称只用于说明，不表示官方合作或背书。
 
 需要多个 Agent 修改同一 Git 仓库时，可在可信规则中设置 `isolation: "worktree"`。每轮在独立 Git 工作树和分支运行；默认不自动合并或推送。它不是安全沙箱，仍须配置适当的 Agent 权限。详见[协议](docs/protocol.md#independent-working-copies)。
+
+项目经理模式可由负责人[指定固定提交和允许改代码的任务](skills/project-manager/usage.md#project-coding-worktrees)。项目进度列出每次尝试的工作树供核查；其他任务和经理回合仍只读。

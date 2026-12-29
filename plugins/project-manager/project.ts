@@ -12,6 +12,7 @@ import {
   reviewPacket,
   type IncidentKind,
 } from "./handoff.ts";
+import { validateWorkspace, type ProjectWorkspace } from "./project-workspace.ts";
 
 export type Route = {
   id: string;
@@ -52,6 +53,7 @@ export type Config = {
   maxConcurrent?: number;
   direct?: boolean;
   directTriage?: boolean;
+  workspace?: ProjectWorkspace;
   tokenBudgets?: Record<string, { limit: number; reserve: number }>;
 };
 type Revision = Pick<Task, "goal" | "outputs"> & { input?: string; regenerate?: string[]; dependencies?: string[] };
@@ -284,6 +286,7 @@ function checkConfig(c: Config) {
     );
   }
   checkDependencies(c.tasks);
+  validateWorkspace(c);
   for (const task of c.tasks) checkOutputs(task.outputs);
   const names = c.tasks.flatMap((t) => t.outputs.map((o) => o.name));
   requireThat(unique(names.map((name) => name.toLowerCase())), "每个交付文件只能由一张任务单负责");

@@ -28,7 +28,7 @@ import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
-import { isolatedCwd } from "./worktree.ts";
+import { gitLocationVariable, isolatedCwd } from "./worktree.ts";
 import { windowsArgument, windowsSupervisor } from "./windows-supervisor.ts";
 
 const DEFAULT_RUNS = path.join(HOME, "worker", "runs");
@@ -117,6 +117,7 @@ function agentEnvironment(entry: Entry, excludedEnv?: RegExp) {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
     if (/^(AGENT_AUTOLOOP_|CLAUDECODE$|CLAUDE_CODE_|CODEX_(?!HOME$))/.test(name)) continue;
+    if (entry.job.worktree && gitLocationVariable(name)) continue;
     if (excludedEnv?.test(name)) continue;
     env[name] = value;
   }
@@ -261,7 +262,10 @@ export function createWorker({
     save(entry);
     const { rule, agent } = entry.job;
     const originalCwd = rule.cwd.replace(/^~(?=[/\\])/, homedir());
-    const cwd = rule.isolation === "worktree" ? isolatedCwd(originalCwd, entry.dir) : originalCwd;
+    const worktree = managed && entry.job.worktree;
+    if (worktree && (rule.isolation !== "worktree" || typeof worktree.base !== "string"))
+      throw new Error("Missing pinned worktree launch configuration");
+    const cwd = rule.isolation === "worktree" ? isolatedCwd(originalCwd, entry.dir, worktree?.base) : originalCwd;
     const turn: Turn = {
       prompt,
       session: entry.session,
@@ -275,6 +279,7 @@ export function createWorker({
       program: agent.program,
       contextFile: path.join(entry.dir, "context.json"),
       folder: entry.dir,
+      ...(worktree && { referenceDir: worktree.referenceDir }),
     };
     if (!existsSync(cwd)) throw new Error(`在 ${cwd} 启动不了：这个目录不存在`);
     const argv = adapter.command(turn);

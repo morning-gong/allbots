@@ -3,6 +3,8 @@ export type Job = {
   run: number;
   token: string;
   attempt: number;
+  /** Managed worker handoff, not a rule or an external event field. */
+  worktree?: { base: string; referenceDir: string };
   rule: Pick<Rule, "name" | "cwd" | "skill" | "prompt" | "title" | "emits" | "isolation">;
   agent: {
     id: string;

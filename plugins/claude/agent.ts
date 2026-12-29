@@ -40,7 +40,7 @@ export default {
     "--permission-mode",
     PERMISSIONS[turn.access],
     "--add-dir",
-    turn.folder,
+    turn.referenceDir ?? turn.folder,
     // Entering a worktree moves the whole transcript under the worktree's project folder (still so on 2.1.317): --resume
     // finds it, but the desktop app, opening the session link from the run's folder, showed only its first message.
     "--disallowedTools=EnterWorktree,ExitWorktree",
