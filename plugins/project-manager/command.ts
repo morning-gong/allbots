@@ -312,10 +312,21 @@ export default async function projectCommand([action, id, extra, last]: string[]
     }
     if (action === "memory-enable") {
       if (!extra || last !== undefined) throw new Error(help);
-      project.enableMemory(
-        { entry: state.config.entries[0], actor: localActor(), id: randomUUID() },
-        json(extra) as MemorySharing,
-      );
+      const policy = json(extra) as MemorySharing;
+      const checkpoints =
+        !!policy &&
+        typeof policy === "object" &&
+        (Object.hasOwn(policy, "checkpointPublishers") ||
+          (!!policy.readers && Object.values(policy.readers).some((rule) => rule?.checkpoints === true)));
+      let entry = state.config.entries[0];
+      const actor = localActor();
+      if (checkpoints) {
+        const start = state.inputs.filter((input) => input.kind === "start");
+        if (start.length !== 1 || start[0].actor !== actor)
+          throw new Error("Only the original local project creator may grant provisional checkpoint sharing");
+        entry = start[0].entry;
+      }
+      project.enableMemory({ entry, actor, id: randomUUID() }, policy);
       return show(project.memory());
     }
     if (action === "memory-disable") {
