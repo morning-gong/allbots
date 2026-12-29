@@ -3,10 +3,25 @@ import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  checkpointContent,
+  checkpointHash,
+  checkpointName,
+  CHECKPOINT_CONTENT_BYTES,
+  CHECKPOINT_RUN_COUNT,
+  CHECKPOINT_RUN_BYTES,
+  type MemoryCheckpointDescriptor,
+  type MemoryCheckpointEvidence,
+  type MemoryCheckpointPublish,
+  type MemoryCheckpointRead,
+  type MemoryCheckpointScope,
+  type MemoryCheckpointTarget,
+} from "./memory-checkpoint.ts";
 
 const KEY = "memory-access.key";
 const DB = "memory-access.sqlite";
 const LIMIT = 8192;
+const PUBLISH_LIMIT = 16 * 1024;
 const MAX_EVIDENCE = 128 * 1024;
 const MAX_RESPONSE = 512 * 1024;
 const MAX_REQUESTS = 512;
@@ -23,7 +38,8 @@ const positive = (value: unknown): value is number =>
 
 export type MemorySharingPolicy = {
   enabled: boolean;
-  readers?: Record<string, { tasks: string[]; source?: true }>;
+  readers?: Record<string, { tasks: string[]; source?: true; checkpoints?: true }>;
+  checkpointPublishers?: Record<string, string[]>;
 };
 export type MemoryReaderAttempt = {
   run: number;
@@ -47,6 +63,7 @@ export type MemoryAccessState = {
   }[];
   attempts: MemoryReaderAttempt[];
   approvals?: { task: string; decision?: string }[];
+  ideas?: { status: string; proposal?: { affected: string[] } }[];
 };
 export type MemoryReadRequest = {
   id: string;
@@ -61,7 +78,14 @@ export type MemorySnapshotRequest = { id: string; kind: "snapshot"; revision?: s
 export type MemoryIndexRequest = { id: string; kind: "index"; targetTask: string; version: number };
 export type MemorySuggestionsRequest = { id: string; kind: "suggestions" };
 type NamedRequest = MemoryReadRequest | MemoryIndexRequest;
-type Request = NamedRequest | MemorySnapshotRequest | MemorySuggestionsRequest;
+export type MemoryCheckpointIndexRequest = MemoryCheckpointTarget & { id: string; kind: "checkpoint-index" };
+export type MemoryCheckpointReadRequest = MemoryCheckpointRead & { id: string; kind: "checkpoint" };
+type CheckpointRequest = MemoryCheckpointIndexRequest | MemoryCheckpointReadRequest;
+type PublishRequest = { id: string; kind: "checkpoint-publish"; name: string; text: string };
+type Request = NamedRequest | MemorySnapshotRequest | MemorySuggestionsRequest | CheckpointRequest | PublishRequest;
+function checkpointRequest(req: Request): req is CheckpointRequest {
+  return req.kind === "checkpoint" || req.kind === "checkpoint-index";
+}
 function namedRequest(req: Request): req is NamedRequest {
   return req.kind === "artifact" || req.kind === "source" || req.kind === "index";
 }
@@ -107,8 +131,20 @@ export type MemoryAccessCallbacks = {
   readSuggestions?: (
     scope: MemorySuggestionScope,
   ) => readonly MemorySuggestion[] | undefined | Promise<readonly MemorySuggestion[] | undefined>;
+  publishCheckpoint?: (
+    source: MemoryCheckpointScope,
+    request: MemoryCheckpointPublish,
+  ) => MemoryCheckpointDescriptor | undefined | Promise<MemoryCheckpointDescriptor | undefined>;
+  readCheckpointIndex?: (
+    reader: MemoryCheckpointScope,
+    target: MemoryCheckpointTarget,
+  ) => readonly MemoryCheckpointDescriptor[] | undefined | Promise<readonly MemoryCheckpointDescriptor[] | undefined>;
+  readCheckpoint?: (
+    reader: MemoryCheckpointScope,
+    target: MemoryCheckpointRead,
+  ) => MemoryCheckpointEvidence | undefined | Promise<MemoryCheckpointEvidence | undefined>;
 };
-export type MemoryGrant = { url: string; token: string; readerRun: number };
+export type MemoryGrant = { url: string; token: string; readerRun: number; publish?: { url: string; token: string } };
 export type MemoryAuditRecord = {
   readerRun: number;
   readerTask: string;
@@ -132,15 +168,13 @@ export type MemoryAuditRecord = {
   status: number;
   at: string;
 };
-type Scope = {
-  run: number;
-  task: string;
-  version: number;
-  route: string;
-  routeHash: string;
+type Scope = MemoryCheckpointScope & {
   hash: string;
+  publishHash: string;
   allowed: Set<string>;
   source: boolean;
+  checkpoints: boolean;
+  publishNames: Set<string>;
 };
 type Success = {
   status: 200;
@@ -234,7 +268,7 @@ export function readMemoryAudit(root: string, limit = 200): MemoryAuditRecord[] 
 function scopes(root: string, state: MemoryAccessState): Scope[] {
   const policy = state.config.memorySharing;
   if (policy?.enabled !== true) return [];
-  const policyHash = digest(stableJson(policy));
+  const policyHash = checkpointHash(policy);
   const result: Scope[] = [];
   for (const attempt of state.attempts) {
     if (
@@ -257,7 +291,7 @@ function scopes(root: string, state: MemoryAccessState): Scope[] {
       continue;
     const rule =
       policy.readers && Object.hasOwn(policy.readers, attempt.task) ? policy.readers[attempt.task] : undefined;
-    const routeHash = digest(stableJson(attempt.route));
+    const routeHash = checkpointHash(attempt.route);
     const allowed =
       Array.isArray(rule?.tasks) && rule.tasks.every((id) => typeof id === "string" && TASK.test(id)) ? rule.tasks : [];
     const scopeHash = digest(
@@ -272,18 +306,47 @@ function scopes(root: string, state: MemoryAccessState): Scope[] {
         policyHash,
       }),
     );
+    const declared =
+      policy.checkpointPublishers && Object.hasOwn(policy.checkpointPublishers, attempt.task)
+        ? policy.checkpointPublishers[attempt.task]
+        : undefined;
+    const publishNames =
+      Array.isArray(declared) && declared.length > 0 && declared.length <= 4 && declared.every(checkpointName)
+        ? declared
+        : [];
     result.push({
       run: attempt.run,
       task: attempt.task,
       version: attempt.version,
       route: attempt.route.id,
       routeHash,
+      policyHash,
       hash: scopeHash,
+      publishHash: checkpointHash({ format: "allbots-memory-publish-v1", scopeHash }),
       allowed: new Set(allowed),
       source: rule?.source === true,
+      checkpoints: rule?.checkpoints === true,
+      publishNames: new Set(publishNames),
     });
   }
   return result;
+}
+function checkpointHeld(state: MemoryAccessState, task: string) {
+  return (
+    !!state.approvals?.some((a) => a.task === task && !a.decision) ||
+    !!state.ideas?.some((i) => i.status === "awaiting-decision" && i.proposal?.affected.includes(task))
+  );
+}
+function scopeIdentity(scope: Scope): MemoryCheckpointScope {
+  const { task, run, version, route, routeHash, policyHash } = scope;
+  return { task, run, version, route, routeHash, policyHash };
+}
+function checkpointTarget(root: string, state: MemoryAccessState, request: CheckpointRequest) {
+  const source = scopes(root, state).find(
+    (s) => s.task === request.targetTask && s.run === request.run && s.version === request.version,
+  );
+  if (!source || checkpointHeld(state, source.task) || !source.publishNames.size) return;
+  return source;
 }
 function validName(name: unknown): name is string {
   return (
@@ -305,8 +368,13 @@ function logicalName(kind: "artifact" | "source", run: number, name: unknown): n
 }
 const onlyKeys = (value: Record<string, unknown>, fields: string[]) =>
   Object.keys(value).every((key) => fields.includes(key));
-function requestFrom(value: unknown): Request | undefined {
+function requestFrom(value: unknown, publish = false): Request | undefined {
   if (!object(value) || typeof value.id !== "string" || !ID.test(value.id)) return;
+  if (publish) {
+    if (!onlyKeys(value, ["id", "name", "text"]) || !checkpointName(value.name) || typeof value.text !== "string")
+      return;
+    return { id: value.id, kind: "checkpoint-publish", name: value.name, text: value.text };
+  }
   if (value.kind === "suggestions")
     return onlyKeys(value, ["id", "kind"]) ? { id: value.id, kind: "suggestions" } : undefined;
   if (value.kind === "snapshot") {
@@ -326,6 +394,40 @@ function requestFrom(value: unknown): Request | undefined {
     )
       return;
     return { id: value.id, kind: "index", targetTask: value.targetTask, version: value.version };
+  }
+  if (value.kind === "checkpoint-index" || value.kind === "checkpoint") {
+    const target =
+      typeof value.targetTask === "string" &&
+      TASK.test(value.targetTask) &&
+      positive(value.run) &&
+      positive(value.version);
+    if (!target) return;
+    const base = {
+      id: value.id,
+      targetTask: value.targetTask as string,
+      run: value.run as number,
+      version: value.version as number,
+    };
+    if (value.kind === "checkpoint-index")
+      return onlyKeys(value, ["id", "kind", "targetTask", "run", "version"])
+        ? { ...base, kind: "checkpoint-index" }
+        : undefined;
+    if (
+      !onlyKeys(value, ["id", "kind", "targetTask", "run", "version", "name", "checkpointId", "expectedSha256"]) ||
+      !checkpointName(value.name) ||
+      typeof value.checkpointId !== "string" ||
+      !SHA.test(value.checkpointId) ||
+      typeof value.expectedSha256 !== "string" ||
+      !SHA.test(value.expectedSha256)
+    )
+      return;
+    return {
+      ...base,
+      kind: "checkpoint",
+      name: value.name,
+      checkpointId: value.checkpointId,
+      expectedSha256: value.expectedSha256,
+    };
   }
   if (value.kind !== "artifact" && value.kind !== "source") return;
   if (
@@ -393,6 +495,17 @@ const failure = (status: number, state: string): Failure => ({ status, state });
 function callbackFailure(error: unknown): Failure {
   const code = object(error) ? error.code : undefined;
   switch (code) {
+    case "invalid":
+      return failure(400, "invalid-request");
+    case "unauthorized":
+      return failure(403, "forbidden");
+    case "stale":
+    case "integrity":
+      return failure(409, "stale-read");
+    case "conflict":
+      return failure(409, "request-id-conflict");
+    case "quota":
+      return failure(429, "request-limit");
     case "invalid-request":
       return failure(400, "invalid-request");
     case "secret":
@@ -422,9 +535,9 @@ class BodyError extends Error {
     this.code = code;
   }
 }
-function body(req: IncomingMessage): Promise<unknown> {
+function body(req: IncomingMessage, limit = LIMIT): Promise<unknown> {
   const length = req.headers["content-length"];
-  if (typeof length === "string" && Number(length) > LIMIT) return Promise.reject(new BodyError(413, "oversize"));
+  if (typeof length === "string" && Number(length) > limit) return Promise.reject(new BodyError(413, "oversize"));
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0,
@@ -432,7 +545,7 @@ function body(req: IncomingMessage): Promise<unknown> {
     req.on("data", (chunk: Buffer) => {
       if (ended) return;
       size += chunk.length;
-      if (size > LIMIT) {
+      if (size > limit) {
         ended = true;
         reject(new BodyError(413, "oversize"));
         return;
@@ -477,6 +590,57 @@ const outBody = (outcome: Outcome) =>
     ? { ok: true, data: outcome.data, sha256: outcome.sha256 }
     : { ok: false, error: outcome.state };
 
+function checkedCheckpoint(value: unknown, source: Scope): MemoryCheckpointDescriptor | undefined {
+  if (
+    !object(value) ||
+    value.kind !== "checkpoint" ||
+    value.provisional !== true ||
+    value.task !== source.task ||
+    value.run !== source.run ||
+    value.version !== source.version ||
+    !checkpointName(value.name) ||
+    !source.publishNames.has(value.name) ||
+    typeof value.checkpointId !== "string" ||
+    !SHA.test(value.checkpointId) ||
+    typeof value.sha256 !== "string" ||
+    !SHA.test(value.sha256) ||
+    !positive(value.bytes) ||
+    value.bytes > CHECKPOINT_CONTENT_BYTES ||
+    typeof value.publishedAt !== "string" ||
+    value.publishedAt.length > 64 ||
+    !Number.isFinite(Date.parse(value.publishedAt)) ||
+    new Date(value.publishedAt).toISOString() !== value.publishedAt
+  )
+    return;
+  return {
+    kind: "checkpoint",
+    provisional: true,
+    checkpointId: value.checkpointId,
+    task: source.task,
+    run: source.run,
+    version: source.version,
+    name: value.name,
+    sha256: value.sha256,
+    bytes: value.bytes,
+    publishedAt: value.publishedAt,
+  };
+}
+function checkpointSuccess(
+  data: MemoryCheckpointDescriptor | MemoryCheckpointEvidence | readonly MemoryCheckpointDescriptor[],
+): Success {
+  const json = stableJson(data);
+  const descriptor = Array.isArray(data) ? undefined : (data as MemoryCheckpointDescriptor);
+  return {
+    status: 200,
+    state: "ok",
+    data,
+    sha256: descriptor?.sha256 ?? digest(json),
+    bytes: descriptor?.bytes ?? bytes(json),
+    responseSha256: digest(json),
+    ...(descriptor && { revision: descriptor.checkpointId }),
+  };
+}
+
 export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCallbacks) {
   assert(callbacks.state().config.memorySharing?.enabled === true, "Shared memory access is not enabled by the owner");
   const root = realpathSync(rootPath);
@@ -486,18 +650,22 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     host: string | undefined,
     closing = false,
     closed = false;
-  const tokenFor = (scope: Scope) => createHmac("sha256", secret).update(scope.hash).digest("base64url");
-  function authenticate(token: string, state: MemoryAccessState) {
+  const tokenFor = (scope: Scope, publish = false) =>
+    createHmac("sha256", secret)
+      .update(publish ? scope.publishHash : scope.hash)
+      .digest("base64url");
+  function authenticate(token: string, state: MemoryAccessState, publish = false) {
     const candidate = Buffer.from(token, "base64url");
     if (candidate.length !== 32 || candidate.toString("base64url") !== token) return;
     let match: Scope | undefined;
     for (const scope of scopes(root, state)) {
-      if (timingSafeEqual(candidate, Buffer.from(tokenFor(scope), "base64url"))) match = scope;
+      if (publish && (!scope.publishNames.size || checkpointHeld(state, scope.task))) continue;
+      if (timingSafeEqual(candidate, Buffer.from(tokenFor(scope, publish), "base64url"))) match = scope;
     }
     return match;
   }
   function containsGrant(text: string, state: MemoryAccessState) {
-    return scopes(root, state).some((scope) => text.includes(tokenFor(scope)));
+    return scopes(root, state).some((scope) => text.includes(tokenFor(scope)) || text.includes(tokenFor(scope, true)));
   }
   const byId = db.prepare("SELECT * FROM reads WHERE readerRun=? AND idHash=?");
   const count = db.prepare("SELECT COUNT(*) AS count FROM reads WHERE readerRun=?");
@@ -507,21 +675,22 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
   const find = (run: number, idHash: string) => byId.get(run, idHash) as unknown as MemoryAuditRecord | undefined;
   function record(scope: Scope, req: Request, idHash: string, requestHash: string, outcome: Outcome) {
     const success = outcome.state === "ok" && "data" in outcome ? outcome : undefined;
-    const named = req.kind === "artifact" || req.kind === "source";
+    const named = req.kind === "artifact" || req.kind === "source" || req.kind === "checkpoint";
+    const own = req.kind === "suggestions" || req.kind === "checkpoint-publish";
     insert.run(
       scope.run,
       scope.task,
       scope.version,
       scope.route,
       idHash,
-      scope.hash,
+      req.kind === "checkpoint-publish" ? scope.publishHash : scope.hash,
       requestHash,
       req.kind,
-      req.kind === "suggestions" ? scope.task : namedRequest(req) ? req.targetTask : null,
-      req.kind === "suggestions" ? scope.run : named ? req.run : null,
-      req.kind === "suggestions" ? scope.version : namedRequest(req) ? req.version : null,
-      named ? req.name : null,
-      req.kind === "snapshot" ? (req.revision ?? null) : null,
+      own ? scope.task : namedRequest(req) || checkpointRequest(req) ? req.targetTask : null,
+      own ? scope.run : named || checkpointRequest(req) ? req.run : null,
+      own ? scope.version : namedRequest(req) || checkpointRequest(req) ? req.version : null,
+      named || req.kind === "checkpoint-publish" ? req.name : null,
+      req.kind === "snapshot" ? (req.revision ?? null) : req.kind === "checkpoint" ? req.checkpointId : null,
       named ? (req.expectedSha256 ?? null) : null,
       success?.revision ?? null,
       success?.sha256 ?? null,
@@ -542,6 +711,79 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     original?: MemoryAuditRecord,
   ): Promise<Outcome> {
     try {
+      if (req.kind === "checkpoint-publish") {
+        if (!callbacks.publishCheckpoint) return failure(404, "unavailable");
+        if (!scope.publishNames.has(req.name)) return failure(403, "forbidden");
+        if (bytes(req.text) > CHECKPOINT_CONTENT_BYTES) return failure(413, "oversize");
+        const content = checkpointContent(req.name, req.text);
+        const idHash = digest(req.id);
+        const value = await callbacks.publishCheckpoint(scopeIdentity(scope), {
+          idHash,
+          requestHash: checkpointHash({ idHash, name: req.name, text: req.text }),
+          name: req.name,
+          text: req.text,
+          ...content,
+        });
+        if (value === undefined) return failure(404, "unavailable");
+        const descriptor = checkedCheckpoint(value, scope);
+        if (
+          !descriptor ||
+          descriptor.name !== req.name ||
+          descriptor.sha256 !== content.sha256 ||
+          descriptor.bytes !== content.bytes
+        )
+          return failure(409, "stale-read");
+        return checkpointSuccess(descriptor);
+      }
+      if (checkpointRequest(req)) {
+        const source = checkpointTarget(root, state, req);
+        if (!source) return failure(409, "stale-read");
+        const target = { targetTask: req.targetTask, run: req.run, version: req.version };
+        if (req.kind === "checkpoint-index") {
+          if (!callbacks.readCheckpointIndex) return failure(404, "unavailable");
+          const list = await callbacks.readCheckpointIndex(scopeIdentity(scope), target);
+          if (!Array.isArray(list)) return failure(404, "unavailable");
+          if (list.length > CHECKPOINT_RUN_COUNT) return failure(413, "oversize");
+          const entries = new Map<string, MemoryCheckpointDescriptor>();
+          for (const value of list) {
+            const descriptor = checkedCheckpoint(value, source);
+            if (!descriptor || entries.has(descriptor.checkpointId)) return failure(409, "stale-read");
+            entries.set(descriptor.checkpointId, descriptor);
+          }
+          if ([...entries.values()].reduce((n, entry) => n + entry.bytes, 0) > CHECKPOINT_RUN_BYTES)
+            return failure(413, "oversize");
+          return checkpointSuccess([...entries.values()].sort((a, b) => a.checkpointId.localeCompare(b.checkpointId)));
+        }
+        if (!source.publishNames.has(req.name)) return failure(403, "forbidden");
+        if (!callbacks.readCheckpoint) return failure(404, "unavailable");
+        const value = await callbacks.readCheckpoint(scopeIdentity(scope), {
+          ...target,
+          name: req.name,
+          checkpointId: req.checkpointId,
+          expectedSha256: req.expectedSha256,
+        });
+        if (value === undefined) return failure(404, "not-found");
+        const descriptor = checkedCheckpoint(value, source);
+        if (
+          !descriptor ||
+          descriptor.name !== req.name ||
+          descriptor.checkpointId !== req.checkpointId ||
+          descriptor.sha256 !== req.expectedSha256 ||
+          !object(value) ||
+          typeof value.text !== "string"
+        )
+          return failure(409, "stale-read");
+        if (bytes(value.text) > CHECKPOINT_CONTENT_BYTES) return failure(413, "oversize");
+        let content: { sha256: string; bytes: number };
+        try {
+          content = checkpointContent(descriptor.name, value.text);
+        } catch {
+          return failure(409, "stale-read");
+        }
+        if (content.sha256 !== descriptor.sha256 || content.bytes !== descriptor.bytes)
+          return failure(409, "stale-read");
+        return checkpointSuccess({ ...descriptor, text: value.text });
+      }
       if (req.kind === "suggestions") {
         if (!callbacks.readSuggestions) return failure(404, "unavailable");
         const found = await callbacks.readSuggestions({
@@ -745,7 +987,8 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       respond(res, 403, { ok: false, error: "forbidden" });
       return;
     }
-    if (req.url !== "/read") {
+    const publishing = req.url === "/publish";
+    if (req.url !== "/read" && !publishing) {
       respond(res, 404, { ok: false, error: "not-found" });
       return;
     }
@@ -761,7 +1004,7 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       return;
     }
     const first = callbacks.state();
-    const scope = authenticate(token, first);
+    const scope = authenticate(token, first, publishing);
     if (!scope) {
       respond(res, 401, { ok: false, error: "unauthorized" });
       return;
@@ -776,7 +1019,7 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     }
     let value: unknown;
     try {
-      value = await body(req);
+      value = await body(req, publishing ? PUBLISH_LIMIT : LIMIT);
     } catch (error) {
       const reason = error instanceof BodyError ? error : new BodyError(400, "invalid-request");
       respond(res, reason.status, { ok: false, error: reason.code });
@@ -786,13 +1029,13 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       respond(res, 503, { ok: false, error: "closed" });
       return;
     }
-    const input = requestFrom(value);
+    const input = requestFrom(value, publishing);
     if (!input) {
       respond(res, 400, { ok: false, error: "invalid-request" });
       return;
     }
     const state = callbacks.state();
-    const current = authenticate(token, state);
+    const current = authenticate(token, state, publishing);
     if (!current || current.hash !== scope.hash) {
       respond(res, 401, { ok: false, error: "unauthorized" });
       return;
@@ -804,8 +1047,9 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     }
     const idHash = digest(input.id),
       requestHash = digest(normalized);
+    const auditScope = publishing ? scope.publishHash : scope.hash;
     const original = find(scope.run, idHash);
-    if (original && (original.scopeHash !== scope.hash || original.requestHash !== requestHash)) {
+    if (original && (original.scopeHash !== auditScope || original.requestHash !== requestHash)) {
       respond(res, 409, { ok: false, error: "request-id-conflict" });
       return;
     }
@@ -819,7 +1063,17 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     }
     let result: Outcome;
     let target: string | undefined;
-    if (namedRequest(input) && (!scope.allowed.has(input.targetTask) || (input.kind === "source" && !scope.source)))
+    if (
+      checkpointRequest(input) &&
+      (!scope.checkpoints || !scope.allowed.has(input.targetTask) || checkpointHeld(state, scope.task))
+    )
+      result = failure(403, "forbidden");
+    else if (checkpointRequest(input) && !(target = checkpointTarget(root, state, input)?.hash))
+      result = failure(409, "stale-read");
+    else if (
+      namedRequest(input) &&
+      (!scope.allowed.has(input.targetTask) || (input.kind === "source" && !scope.source))
+    )
       result = failure(403, "forbidden");
     else if (namedRequest(input) && !(target = targetStamp(state, input))) result = failure(409, "stale-read");
     else result = await fetchData(input, state, scope, original);
@@ -829,7 +1083,7 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       return;
     }
     let after = callbacks.state();
-    let still = authenticate(token, after);
+    let still = authenticate(token, after, publishing);
     if (!still || still.hash !== scope.hash) {
       if (!original) record(scope, input, idHash, requestHash, failure(401, "unauthorized"));
       respond(res, 401, { ok: false, error: "unauthorized" });
@@ -838,31 +1092,48 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     // Same-version advice can be superseded or dismissed without revoking the reader's grant. Re-read its
     // canonical scoped list before publication; only the same complete result is evidence for this request.
     // This is a checked snapshot, not an atomic lock on an independently running owner process.
-    if (input.kind === "suggestions" && result.state === "ok" && "data" in result) {
-      const rechecked = await fetchData(input, after, still, original);
-      if (closing) {
-        respond(res, 503, { ok: false, error: "closed" });
-        return;
+    if (
+      (input.kind === "suggestions" || input.kind === "checkpoint-index") &&
+      result.state === "ok" &&
+      "data" in result
+    ) {
+      if (
+        input.kind === "checkpoint-index" &&
+        (checkpointHeld(after, scope.task) || checkpointTarget(root, after, input)?.hash !== target)
+      ) {
+        result = failure(409, "stale-read");
+      } else {
+        const rechecked = await fetchData(input, after, still, original);
+        if (closing) {
+          respond(res, 503, { ok: false, error: "closed" });
+          return;
+        }
+        after = callbacks.state();
+        still = authenticate(token, after, publishing);
+        if (!still || still.hash !== scope.hash) {
+          if (!original) record(scope, input, idHash, requestHash, failure(401, "unauthorized"));
+          respond(res, 401, { ok: false, error: "unauthorized" });
+          return;
+        }
+        result =
+          rechecked.state === "ok" &&
+          "data" in rechecked &&
+          rechecked.responseSha256 === result.responseSha256 &&
+          rechecked.sha256 === result.sha256 &&
+          rechecked.bytes === result.bytes
+            ? rechecked
+            : failure(409, "stale-read");
       }
-      after = callbacks.state();
-      still = authenticate(token, after);
-      if (!still || still.hash !== scope.hash) {
-        if (!original) record(scope, input, idHash, requestHash, failure(401, "unauthorized"));
-        respond(res, 401, { ok: false, error: "unauthorized" });
-        return;
-      }
-      result =
-        rechecked.state === "ok" &&
-        "data" in rechecked &&
-        rechecked.responseSha256 === result.responseSha256 &&
-        rechecked.sha256 === result.sha256 &&
-        rechecked.bytes === result.bytes
-          ? rechecked
-          : failure(409, "stale-read");
     }
     if (result.state === "ok" && "data" in result) {
       if (namedRequest(input) && targetStamp(after, input) !== target) result = failure(409, "stale-read");
-      else if (containsGrant(stableJson(result.data), after)) result = failure(403, "forbidden");
+      else if (
+        checkpointRequest(input) &&
+        (checkpointHeld(after, scope.task) || checkpointTarget(root, after, input)?.hash !== target)
+      )
+        result = failure(409, "stale-read");
+      else if (containsGrant(stableJson(result.data), state) || containsGrant(stableJson(result.data), after))
+        result = failure(403, "forbidden");
     }
     const row = original ?? record(scope, input, idHash, requestHash, result);
     if (!row) {
@@ -870,7 +1141,7 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
       return;
     }
     // Another service instance may have committed this request while we were reading. The durable row wins.
-    if (row.scopeHash !== scope.hash || row.requestHash !== requestHash) {
+    if (row.scopeHash !== auditScope || row.requestHash !== requestHash) {
       respond(res, 409, { ok: false, error: "request-id-conflict" });
       return;
     }
@@ -919,7 +1190,8 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
     ready: () => listening,
     grant(attempt: MemoryReaderAttempt): MemoryGrant | undefined {
       if (!url || closing || attempt.status !== "reserved") return;
-      const scope = scopes(root, callbacks.state()).find(
+      const state = callbacks.state();
+      const scope = scopes(root, state).find(
         (s) =>
           s.run === attempt.run &&
           s.task === attempt.task &&
@@ -927,7 +1199,18 @@ export function createMemoryAccess(rootPath: string, callbacks: MemoryAccessCall
           s.route === attempt.route.id &&
           s.routeHash === digest(stableJson(attempt.route)),
       );
-      return scope && { url, token: tokenFor(scope), readerRun: scope.run };
+      return (
+        scope && {
+          url,
+          token: tokenFor(scope),
+          readerRun: scope.run,
+          ...(callbacks.publishCheckpoint &&
+            scope.publishNames.size &&
+            !checkpointHeld(state, scope.task) && {
+              publish: { url: "http://" + host + "/publish", token: tokenFor(scope, true) },
+            }),
+        }
+      );
     },
     audit: (limit = 200) => (closed ? readMemoryAudit(root, limit) : auditRows(db, limit)),
     close(): Promise<void> {
