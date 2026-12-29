@@ -224,19 +224,18 @@ test("active independent workers publish and read one scoped provisional checkpo
       }),
     );
   };
+  const commandCLI = (action: string) =>
+    spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", cli, "project", action, "demo"], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_AUTOLOOP_HOME: area },
+      timeout: 15000,
+      windowsHide: true,
+    });
   const historyCLI = (): Descriptor[] => {
-    const result = spawnSync(
-      process.execPath,
-      ["--disable-warning=ExperimentalWarning", cli, "project", "checkpoint-list", "demo"],
-      {
-        encoding: "utf8",
-        env: { ...process.env, AGENT_AUTOLOOP_HOME: area },
-        timeout: 15000,
-        windowsHide: true,
-      },
-    );
+    const result = commandCLI("checkpoint-list");
     assert.equal(result.status, 0, result.stderr + result.stdout);
     assert.ok(!result.stdout.includes(marker));
+    assert.ok(!result.stdout.includes(secretTail));
     return JSON.parse(result.stdout);
   };
   try {
@@ -312,6 +311,23 @@ test("active independent workers publish and read one scoped provisional checkpo
     assert.ok(!JSON.stringify(complete).includes(marker));
     assert.deepEqual(p.checkpointHistory(), history, "Revocation keeps only owner-visible metadata history");
     assert.deepEqual(historyCLI(), history);
+    const deniedMemory = commandCLI("memory");
+    assert.notEqual(deniedMemory.status, 0, "Revocation must not allow the normal memory view");
+    assert.notEqual(commandCLI("memory-history").status, 0, "Revocation must not allow the normal snapshot history");
+    const ownerAudit = commandCLI("memory-audit");
+    assert.equal(ownerAudit.status, 0, ownerAudit.stderr + ownerAudit.stdout);
+    assert.ok(!ownerAudit.stdout.includes(marker));
+    assert.ok(!ownerAudit.stdout.includes(secretTail));
+    const afterAudit: ReturnType<typeof readMemoryAudit> = JSON.parse(ownerAudit.stdout);
+    assert.deepEqual(afterAudit, readMemoryAudit(root));
+    assert.equal(
+      afterAudit.filter((a) => String(a.kind) === "checkpoint-publish" && a.idHash === hash("publish-one")).length,
+      1,
+    );
+    assert.equal(
+      afterAudit.filter((a) => String(a.kind) === "checkpoint" && a.idHash === hash("checkpoint-read-live")).length,
+      1,
+    );
   } finally {
     if (!marked("abort.fixture")) mark("abort.fixture");
     runner.close();
