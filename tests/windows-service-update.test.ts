@@ -27,7 +27,8 @@ if (script.includes("Register-ScheduledTask") && existsSync(${JSON.stringify(ref
   process.exit(1);
 }
 if (script.includes("Unregister-ScheduledTask")) process.stdout.write("removed");
-if (script.includes("Win32_Process")) process.stdout.write("node agent-autoloop.ts up");
+else if (script.includes("Stop-ScheduledTask")) process.stdout.write("owned");
+if (script.includes("Win32_Process")) process.stdout.write(${JSON.stringify(`node "${join(import.meta.dirname, "../bin/agent-autoloop.ts")}" up --home "${home}"`)});
 `,
 );
 chmodSync(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), 0o755);
@@ -84,6 +85,10 @@ test("once the new task is registered, the old hub is stopped and the task start
     const registered = done.findIndex((script) => script.includes("Register-ScheduledTask"));
     const started = done.findLastIndex((script) => script.includes("Start-ScheduledTask"));
     assert.ok(registered >= 0 && started >= registered, "the task wasn't started after it was registered");
+    assert.ok(
+      done[registered].includes("-Force:($disposition -eq 'owned')"),
+      "an absent task must not force-overwrite a concurrent registration",
+    );
   } finally {
     if (alive(hub)) process.kill(hub);
   }

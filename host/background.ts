@@ -9,7 +9,12 @@ mkdirSync(path.join(home, "logs"), { recursive: true });
 const log = openSync(path.join(home, "logs", "up.log"), "a");
 const child = spawn(
   process.execPath,
-  ["--disable-warning=ExperimentalWarning", path.join(import.meta.dirname, "../bin/agent-autoloop.ts"), "up"],
+  [
+    "--disable-warning=ExperimentalWarning",
+    path.join(import.meta.dirname, "../bin/agent-autoloop.ts"),
+    "up",
+    ...(process.platform === "win32" ? ["--home", home] : []),
+  ],
   {
     env: { ...process.env, AGENT_AUTOLOOP_HOME: home },
     stdio: ["ignore", log, log],

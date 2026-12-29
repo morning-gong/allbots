@@ -23,6 +23,7 @@ import {
   startupInstead,
   systemUnit,
   untilAnswering,
+  validateWindowsUpHome,
 } from "../host/service.ts";
 import { versionLine } from "../host/version.ts";
 import { clockFor, colorFor, render, replayCommand, skippedLine } from "./status.ts";
@@ -79,7 +80,7 @@ const HELP = `Agent 自动化中台
   agent-autoloop uninstall [--yes]       卸载程序并保留数据；--yes 跳过确认
   agent-autoloop --version               版本和当前提交
   agent-autoloop help                    这份说明
-  agent-autoloop up                      启动（平时由系统服务调用）
+  agent-autoloop up [--home <本安装的绝对 HOME>]  启动（--home 仅 Windows 范围确认）
   agent-autoloop service install|remove  系统服务
 
 配置和数据在 ${HOME}。规则在 ${RULES_FILE}，改了自动生效。`;
@@ -90,7 +91,7 @@ const INIT_USAGE = `用法：agent-autoloop init [--agent claude|codex] [--comma
   --command    改用别的命令行 Agent；{prompt} 会作为一个独立参数传进去，带空格的路径用引号括起来；
                这台电脑上找不到这个程序就不装
   --port       中台监听的端口，默认 3350
-  --no-service 先不装系统服务，之后手动运行 agent-autoloop up`;
+  --no-service 先不装系统服务，之后手动运行安装器打印的启动命令（Windows 包含 --home）`;
 
 const TRY_USAGE = `用法：agent-autoloop try
 
@@ -173,7 +174,7 @@ rules.json 里这个定时任务要写 cwd；你答了，中台叫醒它的 Agen
   tell: { flags: ["task"], usage: "用法：agent-autoloop tell <编号> [--task 定时任务名]，内容从标准输入读" },
   try: { flags: [], usage: TRY_USAGE },
   uninstall: { flags: ["yes"], usage: UNINSTALL_USAGE },
-  up: { flags: [], usage: "用法：agent-autoloop up" },
+  up: { flags: ["home"], usage: "用法：agent-autoloop up [--home <本安装的绝对 HOME>]（--home 仅 Windows）" },
   update: { flags: [], usage: UPDATE_USAGE },
   why: { flags: ["json"], usage: "用法：agent-autoloop why <第几轮> [--json]" },
 };
@@ -264,6 +265,8 @@ function howToRun() {
   if (found && realpathSync(found) === realpathSync(PROGRAM)) return "agent-autoloop";
   return /\s/.test(PROGRAM) ? `'${PROGRAM}'` : PROGRAM;
 }
+
+const upCommand = () => `${howToRun()} up${process.platform === "win32" ? ` --home ${psQuote(HOME)}` : ""}`;
 
 /**
  * A command line split the way a shell would: spaces part words, quotes keep one together and are dropped. No escapes, as
@@ -380,7 +383,7 @@ async function init(args: string[]) {
   const reach = ownRules ? "  通道：桌面通知\n" : "";
   const run = howToRun();
   const next = named["no-service"]
-    ? `先运行 ${run} up 启动中台，再开一个终端运行 ${run} try 跑一遍完整流程。`
+    ? `先运行 ${upCommand()} 启动中台，再开一个终端运行 ${run} try 跑一遍完整流程。`
     : `运行 ${run} try 跑一遍完整流程。`;
   console.log(`装好了。\n  Agent：${names.join("、")}\n${reach}  规则：${RULES_FILE}\n\n${next}`);
 }
@@ -397,7 +400,7 @@ async function join(args: string[]) {
   }
   writeConfig({ url, worker: { name, key } });
   if (!named["no-service"]) installService();
-  const next = named["no-service"] ? `运行 ${howToRun()} up 开始。` : "";
+  const next = named["no-service"] ? `运行 ${upCommand()} 开始。` : "";
   console.log(`这台电脑以 ${name} 的身份接活了。${next}`);
 }
 
@@ -618,9 +621,14 @@ async function doctor() {
       say(false, (error as Error).message);
     }
   }
-  if (serviceRunning()) say(true, "系统服务在跑");
-  else if (systemUnit()) say(true, "系统级服务在跑");
-  else say(false, "系统服务没在跑：agent-autoloop service install");
+  try {
+    if (serviceRunning()) say(true, "系统服务在跑");
+    else if (systemUnit()) say(true, "系统级服务在跑");
+    else say(false, "系统服务没在跑：agent-autoloop service install");
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+    say(false, `Windows 系统服务状态待核实（并非未安装）：${(error as Error).message}`);
+  }
   try {
     const health = await (await fetch(`${config.url}/healthz`, { signal: AbortSignal.timeout(5000) })).json();
     say(health.ok === true, `中台 ${config.url}（${String(health.commit).slice(0, 12)}）`);
@@ -751,7 +759,7 @@ async function restoreCommand(args: string[]) {
   }
   const { restore } = await import("./backup.ts");
   const { safety } = await restore(HOME, path.resolve(rest[0]));
-  console.log(`恢复好了。原来的文件在 ${safety}。\n启动：agent-autoloop up 或 agent-autoloop service install`);
+  console.log(`恢复好了。原来的文件在 ${safety}。\n启动：${upCommand()} 或 agent-autoloop service install`);
 }
 
 async function rulesCommand(args: string[]) {
@@ -898,9 +906,17 @@ async function update() {
   const { changed, to } = updateCode(ROOT);
   const version = to ? `（${to}）` : "";
   if (!changed) return console.log(`已经是最新的${version}。`);
-  const told = restartService();
-  if (told === undefined) await waitForHub();
-  console.log(`更新好了${version}。${told ?? ""}`);
+  try {
+    const told = restartService();
+    if (told === undefined) await waitForHub();
+    console.log(`更新好了${version}。${told ?? ""}`);
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+    throw new Error(
+      `代码已更新${version}，但未确认 Windows 登录任务与新版中台已安全重启。${(error as Error).message}`,
+      { cause: error },
+    );
+  }
 }
 
 async function askAtTerminal(question: string) {
@@ -917,7 +933,10 @@ const commands: Record<string, () => unknown> = {
   add: () => addPlugin(args),
   init: () => init(args),
   join: () => join(args),
-  up: async () => (await import("../host/up.ts")).up(),
+  up: async () => {
+    validateWindowsUpHome(args);
+    return (await import("../host/up.ts")).up();
+  },
   try: () => tryIt(),
   status: () => status(flags(args).named),
   why: () => why(args),

@@ -57,6 +57,28 @@ AGENT_AUTOLOOP_REPO=/path/to/agent-autoloop sh /path/to/agent-autoloop/install.s
 
 升级时若投影格式有变化，会自动从旧日志逐条重建，历史多时首次启动需要等待；之后正常启动直接复用投影。原日志和已有卡片链接保留，不需要手动迁移。
 
+## Windows 无服务安装、停止与卸载的受限权限边界
+
+`install.ps1 --no-service` 不注册新的登录任务；不代表同名旧任务或其他手工任务一定不存在。Windows 手动启动时请使用安装器打印的完整命令。若已设置 `AGENT_AUTOLOOP_HOME`，也可在普通权限 PowerShell 中运行：
+
+```powershell
+node (Join-Path $env:AGENT_AUTOLOOP_HOME 'app\bin\agent-autoloop.ts') up --home "$env:AGENT_AUTOLOOP_HOME"
+```
+
+`--home` 只是明确当前进程属于哪个已经配置的绝对 HOME，不改配置、不提权，与 `AGENT_AUTOLOOP_HOME` 或默认数据目录不一致、重复或缺值都会拒绝。官方 Windows 登录任务同样使用这个范围标记。旧的 `up` 无参数仍可运行，但只有数字 PID、同一程序路径而无法确认 HOME 的进程不能自动停止（应在原启动终端 Ctrl+C，确认退出）。也不能把一个 PID 或命令行当作已验证的进程出生时间或操作系统安全隔离。
+
+`uninstall --yes` 会先精确查询本安装在任务计划程序根目录的 TaskName，再核对唯一的官方启动器、入口与 HOME；明确不属于本安装的同名任务不动，引用本安装但归属不明确的任务拒绝自动处理。只有确认为自己的任务才允许停止、注销或在更新时覆盖；不存在时不强制覆盖同名新任务。查询与后续操作不是 Windows 上的并发原子事务，请勿同时手工改动该登录任务。
+
+如果 Task Scheduler/CIM 拒绝访问（例如 `0x80041003`），程序不能由此推断登录任务不存在。卸载会返回非零并保留程序、配置和记录，不会在查不到归属时停止其他任务或删除 PATH/链接/代码。错误中会给出本安装的**准确任务名**。在平时登录的 Windows PowerShell（不要提权）用该实际名字进行只读检查，例如：
+
+```powershell
+Get-ScheduledTask -TaskName '<错误中显示的准确TaskName>' -TaskPath '\' -ErrorAction Stop
+```
+
+如果仍拒绝访问，请保留安装，先恢复该账号的正常任务计划查询能力，或从平时的登录会话再试；不要全局改变系统任务权限或强制删除目录。若查得本安装自己的任务且查询权限正常，再执行 `agent-autoloop service remove`／`uninstall --yes`。如果仅自己的登记任务已注销、但 `up.pid` 指向的旧中台仍无法核实（CIM 进程命令行不可读、HOME 未绑定或停止未确认），同样不会删除程序；先在原终端停止该进程，查验错误中给出的准确 PID，再重试。不要按进程名称杀其他实例。
+
+本地 Windows 权限受限环境可以验证离线 `--no-service` 安装、运行和任务回执，但若真实 Task Scheduler 查询被拒绝，完整卸载验收仍是**阻塞**，不是成功；`doctor` 会标明服务状态待核实且继续其他检查。代码更新和服务重启也分别报告：没有新提交的 `update` 只表示已是最新代码，实际换版后如果不能确认服务安全重启则返回明确错误。具有正常查询和服务权限的 Windows 用户仍需另行完成真实登录任务和完整卸载验收。
+
 ## 临时 HOME、CI 或没有服务管理器
 
 使用临时 HOME 时不要装系统服务，不改真实用户的 shell 配置和 Agent 配置。保留调用者给定的 `AGENT_AUTOLOOP_HOME`；用真实 `CODEX_HOME` 只为了沿用已经完成的 Codex 登录。

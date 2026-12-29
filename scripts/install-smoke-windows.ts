@@ -68,6 +68,7 @@ try {
   );
   assert.equal(installed.status, 0, installed.stderr || installed.stdout);
   assert.match(installed.stdout, /先运行/);
+  assert.match(installed.stdout, /up --home/);
   assert.ok(existsSync(path.join(home, "app/bin/agent-autoloop.cmd")));
   const expected = spawnSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
   assert.ok(run("--version").includes(expected));
@@ -98,7 +99,7 @@ await hub.delivered(card.id,card.version,'test-'+card.id); } }`,
   config.channels.desktop.use = "test-desktop";
   writeFileSync(configFile, JSON.stringify(config));
   const output = openSync(path.join(work, "up.log"), "a");
-  up = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", cli, "up"], {
+  up = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", cli, "up", "--home", home], {
     env,
     stdio: ["ignore", output, output],
     windowsHide: true,
@@ -117,7 +118,7 @@ await hub.delivered(card.id,card.version,'test-'+card.id); } }`,
   run("answer", card, "2");
   await until(() => run("status").includes("试跑通过"));
   console.log(run("status"));
-  run("update");
+  console.log(run("update")); // A same-commit clone may already be current; this does not prove a service restart.
   run("uninstall", "--yes");
   if (up.exitCode === null) await once(up, "exit");
   assert.ok(existsSync(configFile), "uninstall removed data");
